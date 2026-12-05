@@ -1,2 +1,234 @@
 # vocorum-bridge
-Pi + firstmate engine for the vocorum chat hub
+
+Pi + firstmate as the engine behind a vocorum category: one category per firstmate home, one channel per project, and one bot that types into the home's live firstmate session the way crew chat does.
+
+It bridges to [vocorum](https://github.com/Xipzer/vocorum), the self-hosted chat hub it runs against.
+
+**Status:** running against a live hub, with Kimaki stopped. Rollback is one command (see [Roll back to Kimaki](#roll-back-to-kimaki)).
+
+## Quick start
+
+```sh
+bin/install.sh                                   # dependency, config, desktop entry
+vocorum bots add vocorum-bridge --guild Home \
+  --out ~/.vocorum/vocorum-bridge.env            # one bot key, never Kimaki's
+$EDITOR config/config.json                       # your homes
+bin/start.sh                                     # or bin/launch.sh for the app window
+```
+
+| Command | What it does |
+|---|---|
+| `bin/install.sh` | `npm install`, copy `config/config.example.json` to `config/config.json`, write and enable the two `systemd --user` units, write `~/.local/share/applications/vocorum-bridge.desktop` |
+| `bin/start.sh` / `bin/stop.sh` | start or stop the bridge: `systemctl --user` when the unit is installed, the scrubbed detached process and `.vocorum-bridge.pid` otherwise |
+| `bin/launch.sh` | make sure the hub and bridge are up, then open vocorum in a Chrome app window (`--no-open` for headless) |
+| `bin/windows-start.sh` | what a Windows taskbar shortcut calls: wait for the WSL user session, ensure both, open the window |
+| `bin/status.sh` | hub, bridge and unit states, and where the logs are |
+| `node src/cli.js doctor` | print the config, the hub, the guild/owner and the channel layout |
+| `node src/cli.js restructure --backup-dir DIR --yes` | the destructive hub restructure (see below) |
+
+## What it does
+
+| Piece | Behaviour |
+|---|---|
+| Category = a firstmate home | `firstmate`; more homes are more categories (see [Add another home](#add-another-home)) |
+| Channels = projects | One `#channel` per line of the home's `data/projects.md`, plus `#firstmate` for the home itself and `#knowledge` for the read-only view |
+| Owner message in a channel | Delivered to the home's live firstmate Pi session through Herdr `agent.prompt`, prefixed with the vocorum channel, project and folder |
+| Half-typed draft in firstmate's pane | The message is refused and the channel says so; nothing is typed over unsent text |
+| Firstmate's replies | Read from its Pi session file and posted back to the channel the message came from, with `-# ┣ tool` lines and the done footer so Overview shows busy/done |
+| Workers | One read-only thread per worker under its project channel, showing status lines; a message there is not sent to the worker |
+| Preferences, skills, memories | Shown read-only in `#knowledge` (captain.md, learnings.md, the home's and the user's skill names and descriptions), refreshed when the files change; never copied into a second store |
+| Who may drive it | Only the hub owner. Bot messages, other users and the `#knowledge` channel are never delivered |
+
+The bridge never starts a Pi session in a firstmate home or a project folder; the home's firstmate keeps its single-session lock.
+
+## Requirements
+
+- Node 22.16 or newer (`node --version`).
+- A vocorum hub on loopback (this one: `~/apps/vocorum`, state `~/.vocorum`, port 47100, updates off).
+- Herdr 0.9 or newer, whose socket `herdr status --json` reports, with the home's firstmate in a pane. The bridge reads Herdr's JSON-RPC socket directly and never drives Herdr lifecycle.
+- Google Chrome or Chromium for the app window (optional; the hub works in any browser).
+
+## The bot key
+
+One key per machine, and it is not Kimaki's:
+
+```sh
+vocorum bots add vocorum-bridge --guild Home --out ~/.vocorum/vocorum-bridge.env
+```
+
+The file is `0600` and holds `KIMAKI_*` names because that is what vocorum writes for any bot; the bridge reads the same names (`KIMAKI_BOT_TOKEN`, `KIMAKI_GATEWAY_APP_ID`, `KIMAKI_GATEWAY_PROXY_URL`). It is read at runtime and never logged. A bot key sees only its servers, so `--guild` matters: without it a bot lands in no server and cannot list anything.
+
+## Configuration
+
+`config/config.json` (copy of `config/config.example.json`):
+
+```json
+{
+  "hub": {
+    "tokenFile": "~/.vocorum/vocorum-bridge.env",
+    "guild": "Home",
+    "stateDir": null
+  },
+  "herdr": { "socket": null, "pollMs": 1000 },
+  "homes": [
+    {
+      "name": "firstmate",
+      "path": "~/firstmate",
+      "firstmateChannel": "firstmate",
+      "projectsFile": "data/projects.md",
+      "projectsDir": "projects",
+      "extraChannels": [
+        { "name": "game-dev", "folder": "~/game-dev", "project": false, "moveExisting": true }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `hub.tokenFile` | The minted bot env file; `0600` |
+| `hub.guild` | Server name or id; one server is chosen when it is the only one the bot sees |
+| `hub.stateDir` | Only for a hub whose state is not `~/.vocorum` (tests); used by `restructure` for `vocorum backup` |
+| `herdr.socket` | Herdr socket; empty finds it from `HERDR_SOCKET_PATH`, then `herdr status --json` |
+| `herdr.pollMs` | How often panes and session files are checked (default 1000) |
+| `homes[].name` | The category name, and the label in the footer |
+| `homes[].path` | The firstmate home; the firstmate pane is the agent pane whose working directory is this path |
+| `homes[].projectsFile` | Relative to the home; the source of the project channels |
+| `homes[].projectsDir` | Relative to the home; each project's folder is `<projectsDir>/<name>` |
+| `homes[].extraChannels` | Channels not in `projects.md`: `project: false` means "name the folder in the prefix, do not treat it as a firstmate project"; `moveExisting` moves an existing channel of that name into the category, history and threads intact |
+
+`#knowledge` is created automatically.
+
+## Restructure
+
+One-time, destructive, and refused without a backup and `--yes`:
+
+```sh
+node src/cli.js restructure --dry-run
+node src/cli.js restructure --backup-dir ~/.vocorum/backups/pre-bridge --yes
+```
+
+It reconciles the category first (creating the category and its channels and moving `moveExisting` channels in), then deletes every channel and category that the bridge does not own, children before parents, and prints each result. A refusal (for example a hub that will not delete its last default channel) is reported, not swallowed. Nothing outside the server is touched. The backup is taken with `vocorum backup`, which is safe while the hub runs.
+
+## Roll back to Kimaki
+
+Kimaki's install, data and bot key are left in place (`~/apps/kimaki`, `~/.vocorum/kimaki-data`, `~/.vocorum/<machine>.env`), so:
+
+```sh
+bin/stop.sh                 # stop the bridge
+~/apps/kimaki/start.sh      # start Kimaki again
+```
+
+Optional, to put the pre-bridge channel layout back:
+
+```sh
+vocorum restore ~/.vocorum/backups/pre-bridge
+```
+
+Then remove the `vocorum-bridge` bot key if it should not exist: `vocorum bots revoke vocorum-bridge`.
+
+## Backup and restore
+
+`vocorum backup DIR` copies both databases, the config, secrets, the hub's Kimaki data and stored files (hard links on the same disk), consistently while the hub runs. `vocorum restore DIR` puts it back in place, here or on a new machine. Take one before a restructure, an update, or any import.
+
+## Desktop, taskbar and one-click start
+
+The hub and the bridge are two `systemd --user` units, written and enabled by `bin/install.sh`:
+
+| Unit | Runs | Restart |
+|---|---|---|
+| `vocorum-hub.service` | `bin/hub-run.sh` (scrubbed `env -i`, loopback only, `~/apps/vocorum`) | on failure |
+| `vocorum-bridge.service` | `bin/run.sh` (scrubbed `env -i`, reads the bot key at runtime) | on failure |
+
+Enabling them is what makes a WSL session start bring both up; nothing is added to Windows startup, and `systemctl --user disable vocorum-hub vocorum-bridge` turns that off again. The scripts resolve node where this machine keeps it, because systemd's `PATH` has no nvm.
+
+On the Linux side, `bin/install.sh` also writes `~/.local/share/applications/vocorum-bridge.desktop`, which runs `bin/launch.sh`: it makes sure the hub and the bridge are up, then opens `google-chrome --app=http://localhost:47100` with its own profile in `~/.cache/vocorum-bridge/chrome-app`, so it comes up through WSLg as its own window and taskbar entry and never mixes with browsing. This window is the quick view while the hub is open-access; the Windows app is the one that can pair and sign in. No token or one-time link is written to disk or logs (the hub's open local access needs none).
+
+### Install the Windows app
+
+The Windows app is what pairs with the hub and keeps you signed in across restarts (the browser window cannot make a passkey in WSL; see [Sign-in](#sign-in-where-a-passkey-can-and-cannot-be-made)). Installers are built from this hub's own vocorum source, so the app matches the hub:
+
+- From the hub: `vocorum apps publish <dir>` on the hub serves the installers from its setup page to any device with a pairing code.
+- Or by hand: the installer is `Vocorum_<version>_x64-setup.exe` with a `SHA256SUMS` beside it. Copy it to Windows (a path such as `\\wsl.localhost\<distro>\home\<user>\firstmate\data\vocorum-app\` opens in Explorer), check the SHA-256, and run it. It installs per user, with no admin rights.
+
+The installer is not code signed, so Windows says "unknown publisher" once: **More info**, then **Run anyway**.
+
+Then pair it: in a WSL terminal run `bin/pair-app.sh`, open the printed `vocorum://pair?...` link on Windows (paste it in the Run dialog or a browser), and confirm in the app. The link is single use and lives 30 minutes, so run it when you are ready; it is never written to disk or logs. Once the app is paired, `vocorum config set localAccess off` is accepted, and every device then needs its own pairing or passkey.
+
+### One-click from a Windows taskbar icon
+
+Windows-to-WSL works even though Linux-to-Windows interop is off: a Windows shortcut runs `wsl.exe`, which starts the WSL session, and `bin/windows-start.sh` waits for the user manager and starts the hub and bridge if they are not running. Windows then opens the app.
+
+1. **Find the distro name.** In PowerShell: `wsl.exe -l -q`.
+2. **Copy the starter.** Copy `bin/windows-start.cmd` to Windows (the Desktop, say), open it in Notepad and set `DISTRO` and `REPO` (this repository's path inside WSL) at the top.
+3. **Pin it.** Right-click the file -> **Pin to taskbar** (or make a shortcut to it first). One click starts WSL if needed, the hub and the bridge, then the Vocorum app.
+
+Without the Windows app, the WSLg window is the one the launcher opens (see below); it cannot sign in once every device must pair.
+
+### Herdr key
+
+Add this to `~/.config/herdr/config.toml` to open the same window from a Herdr key (`prefix+v` is free in Herdr's defaults):
+
+```toml
+[[keys.command]]
+key = "prefix+v"
+type = "shell"
+command = '"$HOME/firstmate/projects/vocorum-bridge/bin/launch.sh"'
+description = "vocorum bridge app"
+```
+
+Pressing it again opens another window on the same hub. `launch.sh --no-open` starts the hub and bridge only.
+
+### Use it from Windows Chrome
+
+WSL here uses mirrored networking, so Windows shares `127.0.0.1` with Linux: Windows Chrome can open `http://localhost:47100` directly, with Windows screenshots and files pasted or dropped straight in. Windows cannot start Linux programs here (interop is off), so the hub and bridge must already be running: use a WSL terminal (`bin/launch.sh --no-open`) or the WSL desktop icon first.
+
+1. Open `http://localhost:47100` in **Windows Chrome** (use `localhost`, not `127.0.0.1`: Chrome keeps separate cookies for the two).
+2. Chrome menu → **Cast, save and share → Install page as app…** (or the install icon in the address bar). The installed app has its own window and taskbar icon and opens straight to the hub.
+3. To keep the servers up after a reboot, start them from WSL (`bin/launch.sh --no-open`) or from the WSL desktop icon; nothing is registered in Windows startup.
+
+## Security
+
+| Property | How |
+|---|---|
+| Loopback only | The hub listens on `127.0.0.1:47100`; the bridge and the app window use loopback. No port forwarding, no tunnel, no change to vocorum's `localAccess` or `updates` settings |
+| Bot key | One per machine, `0600`, read at runtime, never printed or logged; Kimaki's key is never reused |
+| Scrubbed start | `env -i` with `HOME`, `USER`, `LANG`, `PATH` only, so a shell API key never reaches the bridge |
+| Who may drive firstmate | Only the hub owner. Bots, other users, `#knowledge` and worker threads are refused; the draft check refuses over half-typed text |
+| No second store | Preferences, skills and memories stay in the home; the bridge only mirrors them read-only |
+| No Pi in a home | The bridge talks to the existing firstmate pane; it never starts a session in a home or project folder |
+
+The hub's open local access means any program on this computer can read and post as the owner, exactly as before the bridge. That is the hub's setting, not the bridge's; the one-command change is `vocorum config set localAccess off` followed by `vocorum restart`, which then needs a passkey on every device (including the app window). Do not forward the port to other machines.
+
+### Sign-in: where a passkey can and cannot be made
+
+`localAccess off` only works after one of the owner's devices has paired, and the WSLg app window is not such a device: Chrome inside WSL has no platform authenticator (WSL has no Windows Hello and no passkey store), and no Bluetooth for a phone, so `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()` is false and making a passkey there fails with `NotAllowedError`. A passkey in that window needs a USB security key passed through to WSL. It does work in Windows Chrome on the same hub (`http://localhost:47100`, Windows Hello), and the Vocorum app pairs without a passkey (`vocorum pair <name> --here --app`, needs the app installed). So: pair a device that can make a passkey first, then run `vocorum config set localAccess off`: until then, keep this computer's window open-access and loopback-only (the hub listens on `127.0.0.1` only).
+
+## Add another home
+
+Add a second block to `homes` with the home's `name`, `path`, `projectsFile` and `projectsDir`; start (or restart) the bridge. It creates that category and its channels, and reads that home's own firstmate pane, session, summary and knowledge files. Nothing is shared between homes except the bot key and the hub.
+
+## Tests
+
+```sh
+npm test                     # unit tests and the throwaway-hub end-to-end test
+npm run test:unit            # pure modules only, no hub
+test/lab/run-lab.sh          # real Herdr, isolated lab session, stand-in model
+```
+
+`npm test` starts a throwaway hub (temp `VOCORUM_DIR`, random port) and a stand-in Herdr socket: it covers the layout, project and home prefixes, the draft refusal, owner-only delivery, the read-only knowledge view and worker threads, the session mirror (tool lines, footer) and the restructure (including game-dev history surviving the move). `test/lab/run-lab.sh` provisions a named non-default Herdr lab session through firstmate's `fm-herdr-lab.sh`, starts Pi there with a stand-in OpenAI-compatible model on loopback and a throwaway agent dir, then proves `agent.read`, the draft check, `agent.prompt` and the session-file reader against real Herdr. It touches no fleet session, no real home and no paid model.
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| `firstmate is not running in herdr; this message was not sent.` | The home's firstmate pane is not running, or its working directory is not the home path; check `herdr pane list` and the home in `config.json` |
+| `firstmate's input line already holds unsent text` | Finish or clear the draft in the pane, then send again |
+| `could not read firstmate's input line` | Herdr's `agent.read` failed; check the socket in the log |
+| `the bot is not in any server` | The bot key was minted without a guild; `vocorum bots guilds vocorum-bridge Home` |
+| `gateway closed` repeatedly | The hub is down or restarting; the bridge reconnects with backoff and re-reconciles the layout |
+| No `#knowledge` updates | The files' stamps did not change, or the channel was deleted; restart the bridge to adopt it again |
+| Two windows | Each `launch.sh` opens another Chrome app window on the same hub; close the extra ones |
+
+Logs: `~/.vocorum/vocorum-bridge.log` (bridge), `~/.vocorum/vocorum.log` (hub).

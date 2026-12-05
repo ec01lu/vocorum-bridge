@@ -1,0 +1,22 @@
+{
+  "hub": {
+    "tokenFile": "~/.vocorum/vocorum-bridge.env",
+    "guild": "Home"
+  },
+  "herdr": {
+    "socket": null,
+    "pollMs": 1000
+  },
+  "homes": [
+    {
+      "name": "firstmate",
+      "path": "~/firstmate",
+      "firstmateChannel": "firstmate",
+      "projectsFile": "data/projects.md",
+      "projectsDir": "projects",
+      "extraChannels": [
+        { "name": "game-dev", "folder": "~/game-dev", "project": false, "moveExisting": true }
+      ]
+    }
+  ]
+}

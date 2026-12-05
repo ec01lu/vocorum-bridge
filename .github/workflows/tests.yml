@@ -1,0 +1,57 @@
+# The whole suite against a throwaway hub, on every pull request and on main.
+# The hub is built from the public vocorum repo at the commit the bridge was
+# developed against; the real-Herdr lab (test/lab) is not run here.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: 1
+  CHECKPOINT_DISABLE: 1
+  VOCORUM_COMMIT: 53b22ae953b07b5df1fd96c03e050d203fb37fb2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Node 22: the LTS the hub declares (engines >=22.16) and runs on. Node 24's
+      # node:sqlite refuses snowflake-sized integers the hub binds.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Build the vocorum hub the tests run
+        run: |
+          git clone https://github.com/Xipzer/vocorum "$HOME/apps/vocorum"
+          git -C "$HOME/apps/vocorum" checkout --detach "$VOCORUM_COMMIT"
+          cd "$HOME/apps/vocorum"
+          pnpm install --frozen-lockfile
+          pnpm build
+          echo "VOCORUM_BIN=$HOME/apps/vocorum/bin/vocorum.js" >> "$GITHUB_ENV"
+          # `vocorum` on PATH too: the restructure backup shells out to it.
+          mkdir -p "$HOME/bin"
+          printf '#!/bin/sh\nexec node "%s" "$@"\n' "$HOME/apps/vocorum/bin/vocorum.js" > "$HOME/bin/vocorum"
+          chmod +x "$HOME/bin/vocorum"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - run: npm ci
+
+      - run: npm test

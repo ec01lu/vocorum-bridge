@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- vocorum-bridge: a bridge span between two piers, in the report palette. -->
+  <rect width="256" height="256" rx="44" fill="#11161a"/>
+  <rect x="1" y="1" width="254" height="254" rx="43" fill="none" stroke="#1c252c" stroke-width="2"/>
+  <path d="M28 186h200" stroke="#1c252c" stroke-width="18"/>
+  <path d="M40 148c26-46 58-70 88-70s62 24 88 70" fill="none" stroke="#6cc4f5" stroke-width="14" stroke-linecap="round"/>
+  <path d="M40 148v38M216 148v38M88 110v76M168 110v76" stroke="#a7b3bd" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="128" cy="70" r="9" fill="#3fd0a4"/>
+  <path d="M28 196h200" stroke="#f3f1ea" stroke-width="8" stroke-linecap="round"/>
+</svg>
