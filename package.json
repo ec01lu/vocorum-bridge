@@ -1,0 +1,22 @@
+{
+  "name": "vocorum-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pi + firstmate engine for the vocorum chat hub: one category per firstmate home, one channel per project",
+  "type": "module",
+  "bin": {
+    "vocorum-bridge": "./src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js start",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "test:unit": "node --test test/config.test.js test/projects.test.js test/draft.test.js test/session.test.js test/knowledge.test.js test/herdr.test.js"
+  },
+  "engines": {
+    "node": ">=22.16"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "license": "UNLICENSED"
+}

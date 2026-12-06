@@ -1,0 +1,8 @@
+node_modules/
+*.log
+.env
+.vocorum-bridge.pid
+.vocorum-bridge.lock
+chrome-app/
+config/config.json
+config/lab.env
