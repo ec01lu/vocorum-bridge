@@ -1,5 +1,7 @@
 # vocorum-bridge
 
+**TL;DR:** a bridge that puts a firstmate + Pi + Herdr setup onto [vocorum](https://github.com/Xipzer/vocorum), so a firstmate home can be driven from vocorum chat. firstmate is by Kun Chen: [kunchenguid/firstmate](https://github.com/kunchenguid/firstmate).
+
 Pi + firstmate as the engine behind a vocorum category: one category per firstmate home, one channel per project, and one bot that types into the home's live firstmate session the way crew chat does.
 
 It bridges to [vocorum](https://github.com/Xipzer/vocorum), the self-hosted chat hub it runs against.
