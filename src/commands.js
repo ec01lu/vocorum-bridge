@@ -11,7 +11,8 @@
 // The hub is Discord-compatible: commands are guild-scoped, and using one
 // sends INTERACTION_CREATE to this bot.
 import { asSubtext, formatDuration, formatError, truncate } from './render.js'
-import { formatCleared, formatEcho } from './queue.js'
+import { btwThreadName, formatCleared, formatEcho } from './queue.js'
+import { safeLabel } from './bridge.js'
 
 const STRING = 3
 const INTEGER = 4
@@ -155,7 +156,7 @@ async function btwCommand(bridge, interaction, target) {
   }
   const username = interaction.member?.user?.username ?? interaction.user?.username ?? 'user'
   const parentId = info.parentId ?? channelId
-  const name = `btw: ${text.replace(/\s+/g, ' ')}`.slice(0, 100)
+  const name = btwThreadName(text)
   let thread
   try {
     thread = await bridge.hub.createThread(parentId, name)
@@ -163,7 +164,7 @@ async function btwCommand(bridge, interaction, target) {
     await bridge.hub.respondInteraction(interaction, formatError(`could not start the btw thread: ${e.message}`))
     return
   }
-  st.channels.set(thread.id, { ...info, thread: name, parentId })
+  st.channels.set(thread.id, { ...info, thread: safeLabel(name), parentId })
   if (bridge.ownerId) await bridge.hub.addThreadMember(thread.id, bridge.ownerId).catch(() => undefined)
   await bridge.post(st, thread.id, `${asSubtext(`Reusing context from <#${channelId}>`)}\n-# » **${username}:** ${text}`)
   await bridge.deliver(st, st.channels.get(thread.id), thread.id, text, [], interaction.id)

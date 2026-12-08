@@ -48,6 +48,13 @@ function userEntry(text) {
   return line({ type: 'message', timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() } })
 }
 
+// Pi records every typed prompt before it answers; close it so the next test starts idle.
+async function closeLastPrompt() {
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry('', 'aborted'))
+  await sleep(400)
+}
+
 function makeCfg() {
   return {
     hub: { tokenFile: bot.file, guild: 'Home', stateDir: hub.root },
@@ -119,6 +126,7 @@ test('the bridge starts without herdr, then picks it up when it appears', async 
 
   await owner.send(alpha.id, 'delivered after herdr came up')
   await waitFor(() => fake.prompts.some((p) => /delivered after herdr came up/.test(p.text)), { what: 'delivery after rediscovery' })
+  await closeLastPrompt()
 })
 
 test('a herdr restart is recovered without a bridge restart', async () => {
@@ -132,6 +140,7 @@ test('a herdr restart is recovered without a bridge restart', async () => {
   const alpha = await channel('alpha')
   await owner.send(alpha.id, 'delivered after a herdr restart')
   await waitFor(() => fake.prompts.some((p) => /delivered after a herdr restart/.test(p.text)), { what: 'delivery after the herdr restart' })
+  await closeLastPrompt()
 })
 
 test('a reply written while the hub is down is posted when it returns', async () => {
@@ -176,6 +185,7 @@ test('a message sent while the bridge is down is delivered when it starts', asyn
   await owner.send(alpha.id, 'sent while the bridge was down')
   bridge = await startBridge()
   await waitFor(() => fake.prompts.some((p) => /sent while the bridge was down/.test(p.text)), { what: 'catch-up delivery' })
+  await closeLastPrompt()
 })
 
 test('a wedged herdr prompt says so in the channel instead of swallowing the message', async () => {

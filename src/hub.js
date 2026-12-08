@@ -153,8 +153,6 @@ export class VocorumHub extends EventEmitter {
               this.emit('messageDelete', d)
             } else if (p.t === 'INTERACTION_CREATE') {
               this.emit('interactionCreate', d)
-            } else if (p.t === 'THREAD_UPDATE' || p.t === 'CHANNEL_UPDATE') {
-              this.emit('channelUpdate', d)
             }
           } else if (p.op === 9) {
             // Invalid session; report and stop.
@@ -250,21 +248,12 @@ export class VocorumHub extends EventEmitter {
     return this.rest('PATCH', `/channels/${channelId}/messages/${messageId}`, { content })
   }
 
-  async deleteMessage(channelId, messageId) {
-    return this.rest('DELETE', `/channels/${channelId}/messages/${messageId}`)
-  }
-
   async createThread(channelId, name) {
     return this.rest('POST', `/channels/${channelId}/threads`, { name })
   }
 
   async addThreadMember(channelId, userId) {
     return this.rest('PUT', `/channels/${channelId}/thread-members/${userId}`)
-  }
-
-  async getGuildRoles(guildId) {
-    const guild = await this.getGuild(guildId)
-    return Array.isArray(guild?.roles) ? guild.roles : []
   }
 
   // Guild-scoped application commands. Bulk overwrite is idempotent: the hub

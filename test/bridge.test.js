@@ -76,6 +76,13 @@ function userEntry(text) {
   return line({ type: 'message', id: `u${Math.random().toString(36).slice(2)}`, timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() } })
 }
 
+// Pi records every typed prompt before it answers; close it so the next test starts idle.
+async function closeLastPrompt() {
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
+  await sleep(300)
+}
+
 function makeCfg() {
   return {
     hub: { tokenFile: bot.file, guild: 'Home', stateDir: hub.root },
@@ -350,6 +357,32 @@ test('slash commands are registered and /abort stops the run', async () => {
   await sleep(300)
 })
 
+test('/abort in another thread leaves the running thread alone', async () => {
+  const alpha = await channel('alpha')
+  const running = await threadFor(alpha.id, 'what is the state of alpha?')
+  await owner.send(alpha.id, 'an idle side thread')
+  const idle = await waitFor(() => threadFor(alpha.id, 'an idle side thread'), { what: 'the side thread' })
+  await waitFor(() => /an idle side thread$/.test(fake.prompts.at(-1).text), { what: 'the side prompt' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Side done.' }))
+  await waitFor(async () => (await messages(idle.id)).some((m) => m.content === 'Side done.'), { what: 'the side answer' })
+
+  await owner.send(running.id, 'keep running')
+  await waitFor(() => /keep running$/.test(fake.prompts.at(-1).text), { what: 'the running prompt' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Still going.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await messages(running.id)).some((m) => m.content === 'Still going.'), { what: 'the running turn' })
+
+  const keysBefore = fake.keys.length
+  await owner.req('POST', '/client/commands', { channelId: idle.id, name: 'abort', options: [] })
+  await waitFor(async () => (await messages(idle.id)).some((m) => m.content.startsWith('-# Request **aborted**')), { what: 'the abort reply' })
+  assert.equal(fake.keys.length, keysBefore, 'no escape reaches the running thread')
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Finished the running job.' }))
+  await waitFor(async () => (await messages(running.id)).some((m) => m.content === 'Finished the running job.'), { what: 'the running answer' })
+  assert.ok(!(await messages(idle.id)).some((m) => m.content === 'Finished the running job.'))
+  await sleep(300)
+})
+
 test('/queue and /clear-queue work in a thread with Kimaki\'s acks', async () => {
   const beta = await channel('beta')
   await owner.send(beta.id, 'command queue test')
@@ -419,8 +452,7 @@ test('/btw opens its own thread and answers there', async () => {
   await waitFor(async () => (await messages(thread.id)).some((m) => m.content === `-# Session forked! Continue in <#${btw.id}>`), { what: 'the btw reply' })
   const intro = (await messages(btw.id)).map((m) => m.content).join('\n')
   assert.match(intro, new RegExp(`Reusing context from <#${thread.id}>`))
-  fs.appendFileSync(sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
-  await sleep(300)
+  await closeLastPrompt()
 })
 
 test('a burst across threads answers every thread, never the first one twice', async () => {
@@ -435,6 +467,8 @@ test('a burst across threads answers every thread, never the first one twice', a
   // One live session: each thread is answered in turn, in its own thread.
   for (let i = 0; i < names.length; i++) {
     await waitFor(() => fake.prompts.length > before + i, { what: `prompt ${i + 1}` })
+    await sleep(400)
+    assert.equal(fake.prompts.length, before + i + 1, `only prompt ${i + 1} is typed before its answer`)
     const prompt = fake.prompts[before + i]
     const channelId = /\[vocorum channel=(\d+) /.exec(prompt.text)[1]
     fs.appendFileSync(sessionFile, userEntry(prompt.text))
@@ -489,6 +523,7 @@ test('a queued prompt survives a bridge restart', async () => {
   fs.appendFileSync(sessionFile, assistantEntry({ text: 'Finished.' }))
   await waitFor(() => /keep me$/.test(fake.prompts.at(-1)?.text ?? ''), { what: 'the queued prompt after a restart', timeout: 12000 })
   await waitFor(async () => (await messages(thread.id)).some((m) => m.content === '-# Queued message sent'), { what: 'the start reply' })
+  await closeLastPrompt()
 })
 
 test('/session-id acknowledges and answers ephemerally', async () => {
@@ -564,6 +599,7 @@ test('an attachment-only message names its thread Kimaki session', async () => {
   const thread = await waitFor(async () => (await threadsOf(beta.id)).find((t) => t.name === 'Kimaki session'), { what: 'the Kimaki session thread' })
   await waitFor(() => fake.prompts.some((p) => p.text.includes('Files: ') && p.text.includes('pic.png')), { what: 'the attachment prompt' })
   assert.ok(thread)
+  await closeLastPrompt()
 })
 
 test('an oversized owner message is capped before it reaches firstmate', async () => {
@@ -574,6 +610,7 @@ test('an oversized owner message is capped before it reaches firstmate', async (
   const text = fake.prompts.at(-1).text
   assert.ok(text.includes('… (truncated at 32768 bytes)'))
   assert.ok(Buffer.byteLength(text) < 34_000)
+  await closeLastPrompt()
 })
 
 test('a half-typed draft refuses the send and says so, in Kimaki\'s error line', async () => {
@@ -612,6 +649,7 @@ test('an owner attachment reaches firstmate as a local file path', async () => {
   const file = text.split('\nFiles: ')[1].trim()
   assert.equal(fs.readFileSync(file, 'utf8'), 'hello file')
   assert.ok(!(await messages(thread.id)).some((m) => m.author.bot), 'no bot echo for an attachment prompt')
+  await closeLastPrompt()
 })
 
 test('bot messages and the knowledge channel are never delivered', async () => {
@@ -692,6 +730,7 @@ test('a thread name cannot inject a second prefix line', async () => {
   const first = text.split('\n')[0]
   assert.match(first, /^\[vocorum channel=\d+ #firstmate thread "evil name trailing" · home /)
   assert.equal(text.split('\n').filter((l) => l.startsWith('[vocorum channel=')).length, 1)
+  await closeLastPrompt()
 })
 
 test('a bridge restarted mid-turn still answers in the thread that asked', async () => {

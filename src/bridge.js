@@ -27,7 +27,6 @@ import { homeChannelPlan } from './projects.js'
 import { knowledgeView } from './knowledge.js'
 import {
   asSubtext,
-  contextPercent,
   formatBanner,
   formatCompacted,
   formatError,
@@ -57,6 +56,7 @@ const SILENT_FLAGS = 4 | 4096
 const NOTIFY_FLAGS = 4
 const PREFIX_RE = /\[vocorum channel=(\d+) /
 const INTERRUPT_SETTLE_MS = 400
+const PROMPT_SEEN_MS = 30_000
 
 // Anything a hub's markdown could mistake for structure is removed from a
 // thread name before it goes into a prompt, so a thread cannot inject a second
@@ -378,6 +378,7 @@ export class Bridge {
         currentChannelId: saved.currentChannelId ?? null,
         lastChannelId: saved.lastChannelId ?? null,
         turn: null,
+        awaiting: null,
         pending: [],
         bannered: new Set(Array.isArray(saved.bannered) ? saved.bannered : []),
         pendingTools: new Map(),
@@ -608,6 +609,11 @@ export class Bridge {
     }
 
     if (st.reader) await this.mirror(st)
+    if (st.awaiting && Date.now() - st.awaiting.at > PROMPT_SEEN_MS && st.firstmatePane?.agent_status !== 'working') {
+      this.log(`${st.home.name}: no session entry for the prompt to ${st.awaiting.channelId}; releasing it`)
+      st.awaiting = null
+      if (!st.turn) st.currentChannelId = null
+    }
     if (st.knowledgeChannelId) await this.refreshKnowledge(st)
     await this.refreshWorkers(st, panes)
     await this.refreshWaiting(st)
@@ -709,9 +715,7 @@ export class Bridge {
       if (e.type === 'compaction') {
         const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
         if (target) {
-          const tokens = usageTokens(e.usage) || Number(e.tokensBefore) || 0
-          const limit = contextLimitOf(st.lastUsage?.model ?? null, this.cfg)
-          await this.post(st, target, formatCompacted({ tokens: tokens || null, percent: tokens ? contextPercent({ tokens, limit }) : null }))
+          await this.post(st, target, formatCompacted({ tokens: null, percent: null }))
         }
         continue
       }
@@ -722,6 +726,7 @@ export class Bridge {
         // assistant entries belong to this prompt's conversation.
         st.currentChannelId = this.channelFromPrompt(st, e.text)
         st.lastChannelId = st.currentChannelId
+        if (st.awaiting?.channelId === st.currentChannelId) st.awaiting = null
         st.turn = null
         st.lastPromptAt = Number(e.timestamp) || Date.now()
         continue
@@ -792,7 +797,7 @@ export class Bridge {
   async finish(st, e) {
     const turn = st.turn
     const target = turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
-    st.currentChannelId = null
+    st.currentChannelId = st.awaiting?.channelId ?? null
     st.turn = null
     st.pendingTools.clear()
     this.markDirty()
@@ -1128,8 +1133,18 @@ export class Bridge {
       return true
     }
 
+    const priorAwaiting = st.awaiting
+    st.currentChannelId = conversationId
+    st.awaiting = { channelId: conversationId, at: Date.now() }
+    const release = () => {
+      if (running === conversationId) return
+      st.awaiting = priorAwaiting
+      if (!st.turn && st.currentChannelId === conversationId) st.currentChannelId = priorAwaiting?.channelId ?? null
+    }
+
     const ready = await this.checkComposer(st)
     if (!ready.ok) {
+      release()
       await this.post(st, conversationId, formatError(ready.error))
       return false
     }
@@ -1145,6 +1160,7 @@ export class Bridge {
       // The interrupt may have opened or closed a dialog: check again, fail safe.
       const after = await this.checkComposer(st)
       if (!after.ok) {
+        release()
         await this.post(st, conversationId, formatError(after.error))
         return false
       }
@@ -1158,6 +1174,7 @@ export class Bridge {
     try {
       await this.herdr.agentPrompt(st.firstmatePane.pane_id, `${prefix}\n${body}`)
     } catch (e) {
+      release()
       await this.post(st, conversationId, formatError(`herdr did not take the message: ${e.message}`))
       return false
     }
@@ -1295,16 +1312,21 @@ export class Bridge {
 
   // /abort: stop the run, drop the queue and cancel pending UI, like prompt.ts abort.
   async abortConversation(st, channelId) {
-    if (!this.herdr || !st.firstmatePane) throw new Error('firstmate is not running in herdr right now')
-    try {
-      await this.herdr.agentSendKeys(st.firstmatePane.pane_id, ['esc'])
-    } catch (e) {
-      throw new Error(`could not stop the run: ${e.message}`)
+    if (st.currentChannelId === channelId) {
+      if (!this.herdr || !st.firstmatePane) throw new Error('firstmate is not running in herdr right now')
+      try {
+        await this.herdr.agentSendKeys(st.firstmatePane.pane_id, ['esc'])
+      } catch (e) {
+        throw new Error(`could not stop the run: ${e.message}`)
+      }
+      st.turn = null
+      st.currentChannelId = null
+      st.awaiting = null
     }
+    const held = st.pending.filter((p) => p.channelId === channelId)
+    st.pending = st.pending.filter((p) => p.channelId !== channelId)
     const cleared = await this.clearQueue(st, channelId)
-    st.turn = null
-    st.currentChannelId = null
-    return cleared
+    return { cleared: [...held.map((p) => p.text), ...cleared.cleared] }
   }
 
   // ---- interactions --------------------------------------------------------

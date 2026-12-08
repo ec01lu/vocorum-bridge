@@ -80,9 +80,6 @@ export function parseLine(line) {
   if (type === 'model_change') {
     return { type, provider: v.provider ?? null, modelId: v.modelId ?? null, timestamp: v.timestamp ?? null }
   }
-  if (type === 'thinking_level_change') {
-    return { type, thinkingLevel: v.thinkingLevel ?? null, timestamp: v.timestamp ?? null }
-  }
   if (type === 'compaction') {
     return { type, summary: v.summary ?? '', timestamp: v.timestamp ?? null }
   }

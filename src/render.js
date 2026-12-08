@@ -62,14 +62,6 @@ export function formatModelSwitched({ name, variant }) {
   return asSubtext(`Switched model to ${name}${selected ? ` (${selected})` : ''}`)
 }
 
-function agentLabel(agent) {
-  return agent.charAt(0).toUpperCase() + agent.slice(1)
-}
-
-export function formatAgentSwitched({ agent, previous }) {
-  return asSubtext(`Switched agent ${previous ? `from ${agentLabel(previous)} ` : ''}to ${agentLabel(agent)}`)
-}
-
 export function formatFooter({
   directory,
   projectDirectory,
@@ -252,9 +244,6 @@ export function piToolCall(part) {
   }
   if (name === 'write') {
     return { name: 'write', input: { path: String(args.path ?? args.file_path ?? ''), content: String(args.content ?? '') } }
-  }
-  if (name === 'read' || name === 'ls' || name === 'grep' || name === 'find' || name === 'glob') {
-    return { name, input: args }
   }
   return { name, input: args }
 }

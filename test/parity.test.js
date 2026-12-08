@@ -69,7 +69,6 @@ test('our lines equal Kimaki\'s own formatting functions', { skip: available ? f
   assert.equal(ours.formatCompacted({ tokens: 12_000, percent: 12 }), kimaki.formatCompacted({ tokens: 12_000, percent: 12 }))
   assert.equal(ours.formatCompacted({ tokens: null, percent: null }), kimaki.formatCompacted({ tokens: null, percent: null }))
   assert.equal(ours.formatModelSwitched({ name: 'Claude Opus 5.5', variant: 'high' }), kimaki.formatModelSwitched({ name: 'Claude Opus 5.5', variant: 'high' }))
-  assert.equal(ours.formatAgentSwitched({ agent: 'general', previous: 'build' }), kimaki.formatAgentSwitched({ agent: 'general', previous: 'build' }))
   assert.equal(ours.formatSubagentFinished({ agent: 'general', description: 'docs' }), kimaki.formatSubagentFinished({ agent: 'general', description: 'docs' }))
   assert.equal(ours.formatToolFailed({ name: 'shell', message: 'exit 1\nmore' }), kimaki.formatToolFailed({ name: 'shell', message: 'exit 1\nmore' }))
   assert.equal(ours.formatToolFailed({ name: 'glob', message: 'no match', label: 'general' }), kimaki.formatToolFailed({ name: 'glob', message: 'no match', label: 'general' }))
@@ -85,7 +84,6 @@ test('our lines equal Kimaki\'s own formatting functions', { skip: available ? f
 
   // The queue suffix is parsed by Kimaki's routes.ts; the same rule decides
   // whether a message waits or interrupts.
-  const routesPath = path.join(REF, '..', 'src', 'routes.ts')
   const routesDist = path.join(REF, 'routes.js')
   if (fs.existsSync(routesDist)) {
     const routes = await import(routesDist)
@@ -95,17 +93,6 @@ test('our lines equal Kimaki\'s own formatting functions', { skip: available ? f
       const stripped = stripQueueSuffix(text)
       // An empty prompt is dropped by both sides before it reaches a queue.
       assert.equal(stripped.queue && stripped.text !== '', Boolean(expected), `suffix ${JSON.stringify(text)}`)
-    }
-  }
-
-  // The reference implements none of the hub-only features: adding them would
-  // be drift, so the bridge must not either (plan rows I1-I3).
-  const srcDir = fs.existsSync(routesPath) ? path.dirname(routesPath) : null
-  if (srcDir) {
-    const files = fs.readdirSync(srcDir).filter((f) => f.endsWith('.ts') && !f.includes('.test.'))
-    const all = files.map((f) => fs.readFileSync(path.join(srcDir, f), 'utf8')).join('\n')
-    for (const needle of ['/hub/hello', '/hub/live', '/hub/queues', 'run-resume:']) {
-      assert.ok(!all.includes(needle), `Kimaki ${needle} must stay absent on both paths`)
     }
   }
 })
