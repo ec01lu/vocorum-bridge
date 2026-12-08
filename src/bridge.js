@@ -638,7 +638,10 @@ export class Bridge {
     }
     const channelId = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
     const who = this.ownerId ? ` <@${this.ownerId}>` : ''
-    const text = `-# **Question:** ${key.startsWith('pane:') ? 'firstmate is waiting for an answer in its pane' : key.replace(/^status:/, '')}${who}`
+    const reason = key.startsWith('pane:')
+      ? 'firstmate is waiting for an answer in its pane'
+      : key.replace(/^status:/, '').trim()
+    const text = `-# **Question:** ${reason}${who}`
     const sent = await this.post(st, channelId, text, { notify: true })
     st.waiting = { key, channelId }
     st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }

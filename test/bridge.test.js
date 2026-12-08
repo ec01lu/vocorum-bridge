@@ -382,6 +382,9 @@ test('/verbosity text hides tools but keeps file edits', async () => {
   const select = rows.flatMap((row) => row.components ?? []).find((c) => c.type === 3)
   assert.ok(select, 'a select menu is attached')
   assert.equal(select.custom_id, `verbosity:${beta.id}`)
+  // Kimaki omits `default` on the option that is not selected.
+  assert.equal(select.options.find((o) => o.value === 'tools').default, true)
+  assert.ok(!('default' in select.options.find((o) => o.value === 'text')))
   const picked = await owner.req('POST', '/client/interactions', { channelId: thread.id, messageId: menu.id, customId: select.custom_id, type: 'select', values: ['text'] })
   assert.equal(picked.acknowledged, true)
   await waitFor(

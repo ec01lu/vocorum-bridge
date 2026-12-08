@@ -61,8 +61,8 @@ function verbosityMenu(channelId, current) {
             custom_id: `${VERBOSITY_PREFIX}${channelId}`,
             placeholder: 'Select verbosity',
             options: [
-              { label: 'Text and tools', value: 'tools', description: VERBOSITY_TEXT.tools, default: current === 'tools' },
-              { label: 'Text only', value: 'text', description: VERBOSITY_TEXT.text, default: current === 'text' },
+              { label: 'Text and tools', value: 'tools', description: VERBOSITY_TEXT.tools, ...(current === 'tools' && { default: true }) },
+              { label: 'Text only', value: 'text', description: VERBOSITY_TEXT.text, ...(current === 'text' && { default: true }) },
             ],
           },
         ],
