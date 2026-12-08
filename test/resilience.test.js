@@ -41,7 +41,41 @@ function line(v) {
 }
 
 function assistantEntry(text, stopReason = 'stop') {
-  return line({ type: 'message', message: { role: 'assistant', model: 'test/model', stopReason, content: [{ type: 'text', text }] } })
+  return line({ type: 'message', timestamp: Date.now(), message: { role: 'assistant', model: 'test/model', stopReason, timestamp: Date.now(), content: [{ type: 'text', text }] } })
+}
+
+function userEntry(text) {
+  return line({ type: 'message', timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() } })
+}
+
+// Pi records every typed prompt before it answers; close it so the next test starts idle.
+// The bridge is connected, nothing is waiting in the outbox and the live
+// session is idle: every later assertion can rely on a settled pipeline.
+async function settled() {
+  await waitFor(() => bridge.hub?.ws?.readyState === 1, { what: 'the hub socket', timeout: 20_000 })
+  await waitFor(() => bridge.outbox.length === 0, { what: 'the outbox to drain', timeout: 20_000 })
+  await waitFor(
+    () => {
+      const st = [...bridge.homes.values()][0]
+      return st && !st.currentChannelId && !st.turn && !st.awaiting
+    },
+    { what: 'an idle session', timeout: 20_000 },
+  )
+}
+
+// Finish the delivered prompt in the session and wait until the bridge is idle,
+// rather than sleeping a fixed time: the next test's message must not be held
+// behind this turn (the one live session is serialised).
+async function closeLastPrompt() {
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry('', 'aborted'))
+  await waitFor(
+    () => {
+      const st = [...bridge.homes.values()][0]
+      return st && !st.currentChannelId && !st.turn && !st.awaiting
+    },
+    { what: 'the session to go idle', timeout: 15_000 },
+  )
 }
 
 function makeCfg() {
@@ -115,6 +149,7 @@ test('the bridge starts without herdr, then picks it up when it appears', async 
 
   await owner.send(alpha.id, 'delivered after herdr came up')
   await waitFor(() => fake.prompts.some((p) => /delivered after herdr came up/.test(p.text)), { what: 'delivery after rediscovery' })
+  await closeLastPrompt()
 })
 
 test('a herdr restart is recovered without a bridge restart', async () => {
@@ -124,23 +159,33 @@ test('a herdr restart is recovered without a bridge restart', async () => {
   fake = await startFakeHerdr({ socket: socketPath })
   fake.addPane(fakePane({ paneId: 'default:w1:p1', cwd: home, sessionPath: sessionFile }))
   fake.setScreen('default:w1:p1', screen())
-  await waitFor(() => bridge.herdr && logs.filter((l) => /herdr connected at/.test(l)).length >= 2, { what: 'herdr reconnection' })
+  await waitFor(() => bridge.herdr && logs.filter((l) => /herdr connected at/.test(l)).length >= 2, { what: 'herdr reconnection', timeout: 20_000 })
   const alpha = await channel('alpha')
   await owner.send(alpha.id, 'delivered after a herdr restart')
   await waitFor(() => fake.prompts.some((p) => /delivered after a herdr restart/.test(p.text)), { what: 'delivery after the herdr restart' })
+  await closeLastPrompt()
 })
 
 test('a reply written while the hub is down is posted when it returns', async () => {
   const fm = await channel('firstmate')
+  const before = fake.prompts.length
+  await owner.send(fm.id, 'a question before the outage')
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt' })
+  const thread = await waitFor(async () => {
+    const r = await hub.bot(bot.secret).req('GET', `/guilds/${hub.config.guildId}/threads/active`)
+    return (r.threads ?? []).find((t) => t.name === 'a question before the outage') ?? null
+  }, { what: 'the thread' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
   await hub.stop()
   await sleep(200)
+  // Pi answers while the bridge cannot post; the offset makes it replay after.
   fs.appendFileSync(sessionFile, assistantEntry('An answer during the outage.'))
   await sleep(1200)
   await hub.restart()
   await owner.signIn()
-  await waitFor(async () => (await messages(fm.id)).some((m) => /An answer during the outage\./.test(m.content)), {
+  await waitFor(async () => (await messages(thread.id)).some((m) => /An answer during the outage\./.test(m.content)), {
     timeout: 20000,
-    what: 'the held answer',
+    what: 'the answer in its thread',
   })
 })
 
@@ -155,6 +200,9 @@ test('the bridge waits for the hub instead of exiting when it starts first', asy
   await hub.restart()
   await started
   assert.ok(waiting.some((l) => /gateway connected/.test(l)))
+  // Only one bridge may drive the home: a second one would open the same
+  // threads and post the same answers twice.
+  await early.stop()
 })
 
 test('a message sent while the bridge is down is delivered when it starts', async () => {
@@ -163,18 +211,27 @@ test('a message sent while the bridge is down is delivered when it starts', asyn
   await owner.send(alpha.id, 'sent while the bridge was down')
   bridge = await startBridge()
   await waitFor(() => fake.prompts.some((p) => /sent while the bridge was down/.test(p.text)), { what: 'catch-up delivery' })
+  await closeLastPrompt()
+  await settled()
 })
 
 test('a wedged herdr prompt says so in the channel instead of swallowing the message', async () => {
   const alpha = await channel('alpha')
+  await settled()
   fake.holdPrompts(true)
   const count = (await messages(alpha.id)).length
   await owner.send(alpha.id, 'this prompt will hang')
+  // The message opens its thread; the refusal lands there, in Kimaki's error line.
+  const thread = await waitFor(async () => {
+    const r = await hub.bot(bot.secret).req('GET', `/guilds/${hub.config.guildId}/threads/active`)
+    return (r.threads ?? []).find((t) => t.name === 'this prompt will hang') ?? null
+  }, { what: 'the thread' })
   const all = await waitFor(async () => {
-    const msgs = await messages(alpha.id)
+    const msgs = await messages(thread.id)
     return msgs.some((m) => /herdr did not take the message/.test(m.content)) ? msgs : null
-  }, { what: 'the timeout note' })
-  assert.ok(all.length > count)
+  }, { what: 'the timeout note', timeout: 20_000 })
+  assert.ok(all.some((m) => m.content.startsWith('-# ✗ herdr did not take the message')))
+  assert.ok(!(await messages(alpha.id)).some((m) => m.author.bot), 'the channel keeps only the launcher message')
   fake.releasePrompts()
   fake.holdPrompts(false)
 })

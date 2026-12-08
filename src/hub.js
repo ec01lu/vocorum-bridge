@@ -149,6 +149,10 @@ export class VocorumHub extends EventEmitter {
               this.emit('messageCreate', d)
             } else if (p.t === 'MESSAGE_UPDATE') {
               this.emit('messageUpdate', d)
+            } else if (p.t === 'MESSAGE_DELETE') {
+              this.emit('messageDelete', d)
+            } else if (p.t === 'INTERACTION_CREATE') {
+              this.emit('interactionCreate', d)
             }
           } else if (p.op === 9) {
             // Invalid session; report and stop.
@@ -230,8 +234,58 @@ export class VocorumHub extends EventEmitter {
 
   // ---- write helpers (used only within the bridge's own category) ---------
 
-  async sendMessage(channelId, content) {
-    return this.rest('POST', `/channels/${channelId}/messages`, { content })
+  // Kimaki's bot lines never parse mentions or ping; the flags carry whether
+  // the line notifies (footer, error) or is silent (text, tools, banner).
+  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0 } = {}) {
+    const body = { content, allowed_mentions: { parse: [], replied_user: false } }
+    if (replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false }
+    if (components) body.components = components
+    if (flags) body.flags = flags
+    return this.rest('POST', `/channels/${channelId}/messages`, body)
+  }
+
+  async editMessage(channelId, messageId, content) {
+    return this.rest('PATCH', `/channels/${channelId}/messages/${messageId}`, { content })
+  }
+
+  async createThread(channelId, name) {
+    return this.rest('POST', `/channels/${channelId}/threads`, { name })
+  }
+
+  async addThreadMember(channelId, userId) {
+    return this.rest('PUT', `/channels/${channelId}/thread-members/${userId}`)
+  }
+
+  // Guild-scoped application commands. Bulk overwrite is idempotent: the hub
+  // replaces this bot's list, so a restart never leaves a stale command.
+  async putGuildCommands(guildId, commands) {
+    const appId = this.appId || this.userId
+    return this.rest('PUT', `/applications/${appId}/guilds/${guildId}/commands`, commands)
+  }
+
+  // Acknowledge an interaction with a channel message (type 4). `reply` is a
+  // string or Kimaki's `{ content, flags, components }`; the hub validates the
+  // fields, so the object is spread into `data`, never passed as `content`.
+  async respondInteraction(interaction, reply) {
+    if (!interaction?.id || !interaction?.token) return null
+    const value = typeof reply === 'string' ? { content: reply } : { ...(reply ?? {}) }
+    const data = { allowed_mentions: { parse: [], replied_user: false }, ...value }
+    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 4, data })
+  }
+
+  // A component interaction answers by updating the message that holds it (type 7).
+  async updateInteractionMessage(interaction, reply) {
+    if (!interaction?.id || !interaction?.token) return null
+    const value = typeof reply === 'string' ? { content: reply } : { ...(reply ?? {}) }
+    const data = { allowed_mentions: { parse: [], replied_user: false }, ...value }
+    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 7, data })
+  }
+
+  // Attachment bytes, straight from the hub (the URL is a plain download).
+  async fetchAttachment(url) {
+    const res = await fetch(url)
+    if (!res.ok) throw new Error(`attachment ${url}: ${res.status}`)
+    return Buffer.from(await res.arrayBuffer())
   }
 
   async createChannel(guildId, { name, type = ChannelType.GuildText, parentId = null, topic = null, position = 0 }) {

@@ -26,6 +26,7 @@ export async function startFakeHerdr({ dir = null, socket: fixedSocket = null } 
   const panes = []
   const screens = new Map()
   const prompts = []
+  const keys = []
   const requests = []
   const connections = new Set()
   const held = []
@@ -82,6 +83,10 @@ export async function startFakeHerdr({ dir = null, socket: fixedSocket = null } 
       if (text === undefined) return { read: { text: '' } }
       return { read: { text } }
     }
+    if (req.method === 'agent.send-keys') {
+      keys.push({ target, keys: Array.isArray(p.keys) ? p.keys : [p.keys].filter(Boolean) })
+      return {}
+    }
     if (req.method === 'agent.prompt') {
       prompts.push({ target, text: p.text })
       if (holdPrompts) {
@@ -103,6 +108,7 @@ export async function startFakeHerdr({ dir = null, socket: fixedSocket = null } 
     panes,
     screens,
     prompts,
+    keys,
     requests,
     setScreen(paneId, text) {
       screens.set(paneId, text)

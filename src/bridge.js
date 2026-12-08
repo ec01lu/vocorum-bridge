@@ -1,35 +1,62 @@
 // The bridge: connect the vocorum hub to a firstmate home's live Pi session.
 //
-// One category per home. One channel for the home's firstmate, one per
-// project, one read-only "knowledge" channel, and a read-only thread per
-// worker. Owner messages in the firstmate or project channels are delivered
-// to firstmate through herdr `agent.prompt` (refused unless the input line is
-// provably empty); firstmate's replies are read from its Pi session file and
-// posted back to the channel the message came from, with `-# ┣` tool lines and
-// a done footer so the hub's Overview reads busy/done.
+// One category per home, one channel per project. A message in a channel opens
+// a thread named after it and the answer is written there, exactly as Kimaki
+// does with one OpenCode session per thread; the home keeps its single live
+// firstmate session, and turns are serialised through it. Replies are read
+// from the session file and posted as Kimaki's lines: one message per step,
+// `-# ┣ shell _…_` tool lines, the done footer, the banner, errors, compaction.
+// Owner messages are typed into the firstmate pane (herdr `agent.prompt`) only
+// when the input line is provably empty; a busy turn is interrupted with `esc`
+// (a steer), and a message ending in `queue`/`q` waits in a real queue whose
+// acks, edits and deliveries are Kimaki's.
 //
 // Routing is derived from the session file itself: every prompt the bridge
 // types carries `[vocorum channel=<id> …]`, Pi records it as a user entry, and
-// the next assistant turn belongs to that channel. That survives a bridge
-// restart mid-answer and keeps two conversations apart.
+// the next assistant turn belongs to that conversation. That survives a bridge
+// restart mid-answer and keeps two threads apart.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
 import { VocorumHub, ChannelType, StopFlag } from './hub.js'
 import { HerdrClient, discoverSocket, findFirstmatePane, sessionPathOf, sameDir } from './herdr.js'
-import { SessionReader, lastTurnInfo } from './session.js'
+import { SessionReader, lastTurnInfo, sessionIdOf } from './session.js'
 import { inputBox } from './draft.js'
 import { homeChannelPlan } from './projects.js'
 import { knowledgeView } from './knowledge.js'
+import {
+  asSubtext,
+  formatBanner,
+  formatCompacted,
+  formatError,
+  formatFooter,
+  formatModelSwitched,
+  formatSubagentFinished,
+  formatToolFailed,
+  formatToolLine,
+  isToolVisible,
+  piToolCall,
+  splitText,
+} from './render.js'
+import { QUEUED_ACK, QUEUED_SENT, REMOVED_FROM_QUEUE, formatCleared, formatEcho, queueAck, stripQueueSuffix, threadNameFor } from './queue.js'
+import { COMMANDS, handleInteraction } from './commands.js'
+import { contextLimitOf } from './models.js'
 
-const RECONCILE_EVERY = 30_000
 const HERDR_RETRY_MS = 5_000
 const MAX_MESSAGE_BYTES = 32_768
+const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
 const OUTBOX_MAX = 200
 const OUTBOX_ATTEMPTS = 100
 const LOG_EVERY_MS = 5 * 60_000
+const TYPING_REFRESH_MS = 6_500
+// Kimaki's message flags: bot lines are silent, a footer or an error notifies.
+const SILENT_FLAGS = 4 | 4096
+const NOTIFY_FLAGS = 4
 const PREFIX_RE = /\[vocorum channel=(\d+) /
+const INTERRUPT_SETTLE_MS = 400
+const PROMPT_SEEN_MS = 30_000
 
 // Anything a hub's markdown could mistake for structure is removed from a
 // thread name before it goes into a prompt, so a thread cannot inject a second
@@ -52,6 +79,37 @@ export function capText(text, max = MAX_MESSAGE_BYTES) {
   return { text: `${cut.trimEnd()}\n\n… (truncated at ${max} bytes)`, truncated: true }
 }
 
+// Kimaki's permission gate (src/ingress.ts memberCanUseKimaki), on the role ids
+// a message or interaction carries and the guild's role table.
+//   a role named "no-kimaki" always denies
+//   another bot needs a role named "kimaki"
+//   otherwise: guild owner, Administrator, Manage Server, or a role "kimaki"
+export function memberMayDrive({ ownerId, userId, isBot = false, roleIds = [], roles = new Map() }) {
+  const named = (roleIds ?? []).map((id) => roles.get(id)?.name?.toLowerCase()).filter(Boolean)
+  if (named.includes('no-kimaki')) return false
+  if (isBot) return named.includes('kimaki')
+  if (ownerId && userId === ownerId) return true
+  for (const id of roleIds ?? []) {
+    const role = roles.get(id)
+    if (!role) continue
+    const bits = BigInt(role.permissions || '0')
+    if (bits & 8n || bits & 32n) return true
+  }
+  return named.includes('kimaki')
+}
+
+function usageTokens(usage) {
+  if (!usage || typeof usage !== 'object') return 0
+  if (Number.isFinite(usage.totalTokens)) return Number(usage.totalTokens)
+  return ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite']
+    .map((k) => Number(usage[k] ?? 0))
+    .reduce((a, b) => a + b, 0)
+}
+
+function isRoleArray(v) {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string')
+}
+
 export class Bridge {
   constructor(cfg, { log = () => {} } = {}) {
     this.cfg = cfg
@@ -61,6 +119,7 @@ export class Bridge {
     this.herdr = null
     this.guildId = null
     this.ownerId = null
+    this.roles = new Map()
     this.homes = new Map()
     this.lastReconcile = 0
     this.reconnectTimer = null
@@ -75,9 +134,11 @@ export class Bridge {
     this.outbox = []
     this.dirty = false
     this.saveTimer = null
+    this.commandsRegistered = false
     const stateDir = cfg.hub?.stateDir || path.join(os.homedir(), '.vocorum')
     this.stateDir = stateDir
     this.stateFile = path.join(stateDir, 'vocorum-bridge.state.json')
+    this.attachmentsDir = path.join(stateDir, 'attachments')
   }
 
   // ---- persisted state: delivery cursors and the outbox --------------------
@@ -101,9 +162,23 @@ export class Bridge {
     if (this.stopping && !this.dirty) return
     const homes = {}
     for (const st of this.homes.values()) {
-      homes[st.home.name] = { cursors: Object.fromEntries(st.cursors) }
+      homes[st.home.name] = {
+        cursors: Object.fromEntries(st.cursors),
+        // The queue, the session read position and what each thread already
+        // showed must survive a restart: Kimaki keeps its queue in OpenCode and
+        // replays nothing, the bridge has only this file.
+        queues: Object.fromEntries([...st.queues].filter(([, q]) => q.length).map(([id, q]) => [id, q])),
+        verbosity: Object.fromEntries(st.verbosity),
+        bannered: [...st.bannered],
+        session: st.sessionPath ? { path: st.sessionPath, offset: st.reader?.offset ?? 0, ino: st.reader?.ino ?? null } : null,
+        // The conversation a run belongs to, so a resumed reader routes the
+        // answer of a turn that was already open to the thread that asked.
+        currentChannelId: st.currentChannelId ?? null,
+        lastChannelId: st.lastChannelId ?? null,
+        question: st.question ?? null,
+      }
     }
-    const value = { version: 1, homes, outbox: this.outbox.slice(-OUTBOX_MAX) }
+    const value = { version: 3, homes, outbox: this.outbox.slice(-OUTBOX_MAX) }
     try {
       fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const tmp = `${this.stateFile}.tmp`
@@ -160,6 +235,9 @@ export class Bridge {
     const { token, baseUrl, gatewayUrl, appId } = this.cfg.botEnv
     this.hub = new VocorumHub({ token, baseUrl, gatewayUrl, appId })
     this.hub.on('messageCreate', (m) => this.onMessage(m).catch((e) => this.log(`message error: ${e.message}`)))
+    this.hub.on('messageUpdate', (m) => this.onMessageUpdate(m).catch((e) => this.log(`message update error: ${e.message}`)))
+    this.hub.on('messageDelete', (m) => this.onMessageDelete(m).catch((e) => this.log(`message delete error: ${e.message}`)))
+    this.hub.on('interactionCreate', (i) => this.onInteraction(i).catch((e) => this.log(`interaction error: ${e.message}`)))
     this.hub.on('close', (code, reason) => {
       this.log(`gateway closed ${code} ${reason}`)
       this.scheduleReconnect()
@@ -175,7 +253,20 @@ export class Bridge {
     // layout is known (see catchUp), not left to the gateway's replay buffer.
     this.catchUpNeeded = true
     await this.reconcile()
+    await this.registerCommands()
     this.firstConnect = false
+  }
+
+  // Guild-scoped commands, registered once per connection. A failure is not
+  // fatal: messages, steering and the queue keep working without them.
+  async registerCommands() {
+    try {
+      await this.hub.putGuildCommands(this.guildId, COMMANDS)
+      this.commandsRegistered = true
+    } catch (e) {
+      this.commandsRegistered = false
+      this.log(`could not register slash commands: ${e.message}`)
+    }
   }
 
   // The service must outlive a hub restart or a dropped socket. Reconnect with
@@ -234,6 +325,7 @@ export class Bridge {
     this.guildId = guild.id
     const full = await this.hub.getGuild(this.guildId)
     this.ownerId = full?.owner_id ?? guild.owner_id ?? null
+    this.roles = new Map((full?.roles ?? []).map((r) => [r.id, { name: r.name, permissions: r.permissions }]))
   }
 
   // Herdr may not be up yet (a cold WSL start, a herdr restart). That is not a
@@ -272,7 +364,7 @@ export class Bridge {
   async reconcileHome(home) {
     let st = this.homes.get(home.name)
     if (!st) {
-      const persisted = this.persisted?.homes?.[home.name]?.cursors ?? {}
+      const saved = this.persisted?.homes?.[home.name] ?? {}
       st = {
         home,
         channels: new Map(),
@@ -282,16 +374,33 @@ export class Bridge {
         firstmatePane: null,
         sessionPath: null,
         reader: null,
-        turnQueue: [],
-        currentChannelId: null,
+        savedSession: saved.session ?? null,
+        currentChannelId: saved.currentChannelId ?? null,
+        lastChannelId: saved.lastChannelId ?? null,
         turn: null,
-        turnText: '',
+        awaiting: null,
+        pending: [],
+        bannered: new Set(Array.isArray(saved.bannered) ? saved.bannered : []),
+        pendingTools: new Map(),
+        // The queue survives a restart: an acked item is a promise.
+        queues: new Map(Object.entries(saved.queues ?? {}).filter(([, q]) => Array.isArray(q) && q.length)),
+        typingAt: new Map(),
+        verbosity: new Map(Object.entries(saved.verbosity ?? {})),
+        lastUsage: null,
+        lastActivityAt: null,
+        lastActivity: null,
+        waiting: null,
+        question: saved.question ?? null,
+        sessionId: null,
         knowledgeStamp: null,
         knowledgeMessageIds: {},
         knowledgeAdopted: false,
+        knowledgeRetryAt: 0,
+        knowledgeAttempts: 0,
         workers: new Map(),
+        lastConversationByChannel: new Map(),
         workerThreads: new Set(),
-        cursors: new Map(Object.entries(persisted)),
+        cursors: new Map(Object.entries(saved.cursors ?? {})),
         skipped: [],
       }
       this.homes.set(home.name, st)
@@ -330,7 +439,7 @@ export class Bridge {
           name: def.name,
           type: ChannelType.GuildText,
           parentId: category.id,
-          topic: def.kind === 'project' && def.folder ? def.folder : null,
+          topic: def.kind === 'project' && def.folder ? def.folder : def.folder ?? null,
         })
         this.log(`created channel #${def.name} (${channel.id})`)
       }
@@ -355,6 +464,21 @@ export class Bridge {
       }
     }
 
+    // Adopt the conversations that already exist (threads the owner started,
+    // and one per worker below), so a restart keeps routing to them.
+    for (const [id, info] of [...st.channels]) {
+      if (info.kind !== 'firstmate' && info.kind !== 'project' && !(info.kind === 'extra' || info.folder)) continue
+      let threads = []
+      try {
+        threads = await this.hub.listThreads(this.guildId, id)
+      } catch {
+        threads = []
+      }
+      for (const t of threads ?? []) {
+        if (!st.channels.has(t.id)) st.channels.set(t.id, { ...info, thread: safeLabel(t.name), parentId: id })
+      }
+    }
+
     // Drop mappings for channels that no longer exist. Worker threads are not
     // in the guild's channel list, so they are kept until their thread is gone.
     const now = await this.hub.getChannels(this.guildId)
@@ -369,10 +493,9 @@ export class Bridge {
     return homeState.channels.get(channelId) ?? null
   }
 
-  // A channel the bridge has not mapped yet, but whose parent it has: an
-  // existing thread of a project channel (game-dev's threads), or a thread the
-  // owner started there. It inherits the parent's kind and prefix and adds the
-  // thread's name, so firstmate knows which thread it came from.
+  // A channel the bridge has not mapped yet, but whose parent it has: a thread
+  // of a project channel. It inherits the parent's kind and prefix and adds the
+  // thread's name, so firstmate knows which conversation it came from.
   async resolveChannel(homeState, channelId) {
     const known = homeState.channels.get(channelId)
     if (known) return known
@@ -386,9 +509,23 @@ export class Bridge {
     if (ch.type !== ChannelType.PublicThread && ch.type !== ChannelType.PrivateThread) return null
     const parent = homeState.channels.get(ch.parent_id)
     if (!parent) return null
-    const info = { ...parent, name: parent.name, thread: safeLabel(ch.name) }
+    const info = { ...parent, name: parent.name, thread: safeLabel(ch.name), parentId: ch.parent_id }
     homeState.channels.set(channelId, info)
     return info
+  }
+
+  // The project channel a conversation belongs to (the verbosity key).
+  parentChannelId(homeState, channelId) {
+    return homeState.channels.get(channelId)?.parentId ?? channelId
+  }
+
+  contextLimitFor(model) {
+    return contextLimitOf(model, this.cfg)
+  }
+
+  verbosityOf(homeState, channelId) {
+    const key = this.parentChannelId(homeState, channelId)
+    return homeState.verbosity.get(key) ?? 'tools'
   }
 
   // ---- polling ------------------------------------------------------------
@@ -420,7 +557,7 @@ export class Bridge {
         }
       }
 
-      if (Date.now() - this.lastReconcile > RECONCILE_EVERY) {
+      if (Date.now() - this.lastReconcile > (this.cfg.herdr.reconcileMs || 30_000)) {
         try {
           await this.reconcile()
         } catch (e) {
@@ -452,31 +589,88 @@ export class Bridge {
     const sessionPath = fm ? sessionPathOf(fm) : null
     if (sessionPath && sessionPath !== st.sessionPath) {
       st.sessionPath = sessionPath
-      st.reader = new SessionReader(sessionPath, { startAtEnd: true })
-      st.turnQueue = []
-      st.currentChannelId = null
+      // A restarted bridge resumes where it stopped reading: an answer Pi wrote
+      // while it was down is posted, in the thread that asked. A session file
+      // the bridge has not read before starts at its end, so old history is not
+      // replayed as new words; its open turn is adopted from the tail.
+      const saved = st.savedSession
+      const resume = saved && saved.path === sessionPath && Number.isFinite(saved.offset) && saved.offset > 0
+      st.reader = new SessionReader(sessionPath, resume ? { startAtEnd: false, startAt: saved.offset } : { startAtEnd: true })
       st.turn = null
-      st.turnText = ''
+      st.sessionId = sessionIdOf(sessionPath)
+      // The tail decides whether a turn is still open, on a fresh attach and on
+      // a resume: a saved "turn open" is cleared when its last answer is final.
       this.seedPendingTurn(st, sessionPath)
-      this.log(`${st.home.name}: firstmate pane ${fm.pane_id} session ${sessionPath}`)
+      this.log(`${st.home.name}: firstmate pane ${fm.pane_id} session ${sessionPath}${resume ? ` (resumed at byte ${saved.offset})` : ''}`)
     } else if (!sessionPath && st.sessionPath) {
       st.sessionPath = null
       st.reader = null
+      st.sessionId = null
     }
 
     if (st.reader) await this.mirror(st)
+    if (st.awaiting && Date.now() - st.awaiting.at > PROMPT_SEEN_MS && st.firstmatePane?.agent_status !== 'working') {
+      this.log(`${st.home.name}: no session entry for the prompt to ${st.awaiting.channelId}; releasing it`)
+      st.awaiting = null
+    }
     if (st.knowledgeChannelId) await this.refreshKnowledge(st)
     await this.refreshWorkers(st, panes)
+    await this.refreshWaiting(st)
+    if (!this.isBusy(st) && !this.isWaiting(st)) await this.pumpPending(st)
+    if (!this.isBusy(st) && !this.isWaiting(st)) await this.flushQueues(st)
+    await this.pulseTypingIfBusy(st)
+  }
+
+  // Kimaki's `waiting` is a question the owner must answer (a permission or a
+  // form card). firstmate has no such card: it blocks in its pane or reports
+  // `blocked`/`needs-decision` in a status line. Either way the hub should show
+  // `waiting`, not `busy`, and the thread should carry Kimaki's question line.
+  async refreshWaiting(st) {
+    const blocked = st.firstmatePane?.agent_status === 'blocked'
+    const statusKey = readHomeStatus(st.home.path)
+    const key = blocked ? `pane:${st.firstmatePane?.pane_id ?? 'blocked'}` : statusKey
+    if (!key) {
+      if (st.waiting) {
+        st.waiting = null
+        this.markDirty()
+      }
+      return
+    }
+    if (st.waiting?.key === key) return
+    if (st.question?.key === key) {
+      st.waiting = { key, channelId: st.question.channelId }
+      return
+    }
+    const channelId = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+    const who = this.ownerId ? ` <@${this.ownerId}>` : ''
+    const reason = key.startsWith('pane:')
+      ? 'firstmate is waiting for an answer in its pane'
+      : key.replace(/^status:/, '').trim()
+    const text = `-# **Question:** ${reason}${who}`
+    const sent = await this.post(st, channelId, text, { notify: true })
+    st.waiting = { key, channelId }
+    st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }
+    this.markDirty()
   }
 
   // A bridge restarted mid-turn has no user entry to read (the reader starts at
   // the end), so the session's own tail says whose turn is still open.
   seedPendingTurn(st, sessionPath) {
-    const { last, lastUser } = lastTurnInfo(sessionPath)
-    if (!last || !lastUser) return
-    const inFlight = last.role === 'user' || (last.role === 'assistant' && (last.stopReason === 'toolUse' || last.stopReason == null))
-    if (!inFlight) return
-    st.turnQueue.unshift(this.channelFromPrompt(st, lastUser.text))
+    const { lastUser, lastAfterUser } = lastTurnInfo(sessionPath)
+    // Open while the prompt has no final assistant answer. A trailing tool
+    // result still belongs to its turn (session.js lastAfterUser).
+    const final =
+      !lastUser ||
+      (lastAfterUser?.role === 'assistant' &&
+        (lastAfterUser.stopReason === 'stop' || lastAfterUser.stopReason === 'error' || lastAfterUser.stopReason === 'aborted'))
+    if (final) {
+      // Whatever a previous process saved mid-turn is finished now.
+      st.currentChannelId = null
+      return
+    }
+    const channel = this.channelFromPrompt(st, lastUser.text)
+    st.currentChannelId = channel
+    st.lastChannelId = channel
   }
 
   channelFromPrompt(st, text) {
@@ -490,72 +684,228 @@ export class Bridge {
   }
 
   ensureTurn(st) {
-    if (st.currentChannelId) return
-    st.currentChannelId = st.turnQueue.shift() ?? st.firstmateChannelId
-    st.turn = { startedAt: Date.now(), steps: 0, channelId: st.currentChannelId }
+    if (st.turn) return
+    if (!st.currentChannelId) st.currentChannelId = st.lastChannelId ?? st.firstmateChannelId
+    st.turn = { channelId: st.currentChannelId, startedAt: null, usage: 0, model: null, texted: false, lastKind: null }
+  }
+
+  // An open turn, or a pane still working before the first entry appears.
+  isBusy(st) {
+    if (st.turn || st.currentChannelId || st.awaiting) return true
+    const status = st.firstmatePane?.agent_status
+    return status === 'working'
+  }
+
+  // Kimaki stops typing while the agent waits for the user (thread-reducer.ts
+  // isTyping): a blocked pane or a reported hold is not busy-typing.
+  isWaiting(st) {
+    return Boolean(st.waiting) || st.firstmatePane?.agent_status === 'blocked'
   }
 
   async mirror(st) {
     const entries = st.reader.read()
+    if (entries.length) this.markDirty()
     for (const e of entries) {
-      if (e.type !== 'message') continue
-      // A prompt Pi recorded is a turn's origin: the bridge's own deliveries
-      // carry the channel id, a terminal prompt belongs to the home channel.
-      if (e.role === 'user') {
-        st.turnQueue.push(this.channelFromPrompt(st, e.text))
+      if (e.type === 'model_change') {
+        const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+        if (target) await this.post(st, target, formatModelSwitched({ name: e.modelId ?? 'another model' }))
         continue
       }
-      if (e.role !== 'assistant') continue
+      if (e.type === 'compaction') {
+        const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+        if (target) {
+          await this.post(st, target, formatCompacted({ tokens: null, percent: null }))
+        }
+        continue
+      }
+      if (e.type === 'message' && e.role === 'user') {
+        // Every prompt is its own turn (Kimaki's execution). A prompt recorded
+        // while the previous turn was still open means that turn was
+        // interrupted: it closes silently, with no footer, and the next
+        // assistant entries belong to this prompt's conversation.
+        st.currentChannelId = this.channelFromPrompt(st, e.text)
+        st.lastChannelId = st.currentChannelId
+        if (st.awaiting?.channelId === st.currentChannelId) st.awaiting = null
+        st.turn = null
+        st.lastPromptAt = Number(e.timestamp) || Date.now()
+        continue
+      }
+      if (e.type !== 'message' || e.role !== 'assistant') {
+        // Tool failures are the only thing read from results.
+        if (e.type === 'message' && e.role === 'toolResult') await this.toolResult(st, e)
+        continue
+      }
       this.ensureTurn(st)
-      if (e.text && e.text.trim()) st.turnText = `${st.turnText}${st.turnText ? '\n\n' : ''}${e.text.trim()}`
+      const target = st.turn.channelId
+      if (!target) continue
+      if (!st.turn.startedAt) st.turn.startedAt = st.lastPromptAt ?? Number(e.timestamp) ?? Date.now()
+      if (e.model) st.turn.model = { providerID: e.provider ?? null, id: e.model, variant: null }
+      if (e.thinkingLevel) st.turn.thinking = e.thinkingLevel
+      const tokens = usageTokens(e.usage)
+      if (tokens > 0) st.turn.usage = tokens
+      if (tokens > 0 && st.turn.model) {
+        st.lastUsage = { tokens, model: st.turn.model, at: Number(e.timestamp) || Date.now(), sessionId: st.sessionId }
+      }
+      st.lastActivityAt = Number(e.timestamp) || Date.now()
+      st.lastActivity = e.toolCalls[0] ? piToolCall(e.toolCalls[0]).name : e.text?.trim() ? 'the answer' : 'a step'
+      // Kimaki's banner opens the first step of a new conversation.
+      if (st.turn.model && !st.bannered.has(target)) {
+        st.bannered.add(target)
+        this.markDirty()
+        await this.post(st, target, formatBanner({ model: st.turn.model, agent: 'pi' }))
+      }
+      if (e.text && e.text.trim()) {
+        for (const piece of splitText(e.text)) await this.post(st, target, piece)
+        st.turn.texted = true
+        st.turn.lastKind = 'text'
+        await this.pulseTyping(st, target, true)
+      }
       for (const tc of e.toolCalls) await this.step(st, tc)
-      const done = e.toolCalls.length === 0 && (e.stopReason == null || e.stopReason !== 'toolUse')
+      const done = e.toolCalls.length === 0 && e.stopReason !== 'toolUse'
       if (done) await this.finish(st, e)
     }
   }
 
   async step(st, tc) {
-    const target = st.currentChannelId ?? st.firstmateChannelId
+    this.ensureTurn(st)
+    const target = st.turn?.channelId
     if (!target) return
-    if (!st.turn) st.turn = { startedAt: Date.now(), steps: 0, channelId: target }
-    const line = `-# ┣ ${tc.name} \`${tc.summary}\``
-    st.turn.steps++
-    await this.post(st, target, line)
+    const call = piToolCall(tc)
+    st.pendingTools.set(tc.id || `${tc.name}:${Date.now()}`, { call })
+    // Verbosity hides reads and searches, but a failed one still gets its line.
+    if (!isToolVisible(call, this.verbosityOf(st, target))) return
+    // A tool block after text starts with a blank line (thread-reducer.ts toolLine).
+    const text = st.turn.lastKind === 'text' ? `\n${formatToolLine(call)}` : formatToolLine(call)
+    await this.post(st, target, text)
+    st.turn.lastKind = 'tool'
+    await this.pulseTyping(st, target, true)
+  }
+
+  async toolResult(st, e) {
+    if (!e.isError) return
+    const target = st.turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
+    if (!target) return
+    const known = st.pendingTools.get(e.toolCallId)
+    const name = known?.call?.name ?? e.toolName ?? 'tool'
+    // An interrupted call is not a failure to show (thread-reducer.ts:678).
+    if (/aborted|interrupted/i.test(String(e.text ?? ''))) return
+    await this.post(st, target, formatToolFailed({ name, message: e.text }))
+    if (st.turn) st.turn.lastKind = 'tool'
   }
 
   async finish(st, e) {
-    const target = st.currentChannelId ?? st.firstmateChannelId
-    const answer = st.turnText
-    const hadTurn = Boolean(st.turn)
-    const startedAt = st.turn?.startedAt ?? Date.now()
-    st.turnText = ''
+    const turn = st.turn
+    const target = turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
     st.currentChannelId = null
     st.turn = null
+    st.pendingTools.clear()
+    this.markDirty()
     if (!target) return
-    if (!answer && !hadTurn) return
-    // The footer always carries a percentage: the hub's session reader needs
-    // one, and a failed turn still ends the run.
-    const model = e.model ?? 'pi'
-    const failed = e.stopReason === 'error' || e.stopReason === 'aborted'
-    const footer = this.footer(st, startedAt, model, failed)
-    await this.post(st, target, `${answer || '(no text)'}\n${footer}`)
+    const stop = e.stopReason
+    if (stop === 'aborted') {
+      await this.pumpPending(st)
+      await this.deliverNextQueued(st, target)
+      return
+    }
+    if (stop === 'error') {
+      await this.post(st, target, formatError(e.errorMessage || 'the run ended with an error'), { notify: true })
+      await this.pumpPending(st)
+      await this.deliverNextQueued(st, target)
+      return
+    }
+    // A turn that ran no model and posted nothing has nothing to summarise.
+    if (!turn?.model || turn.lastKind === null) {
+      await this.pumpPending(st)
+      await this.deliverNextQueued(st, target)
+      return
+    }
+    const info = await this.resolveChannel(st, target)
+    const folder = info?.folder ?? st.home.path
+    const projectDirectory = info?.kind === 'project' ? info.folder : null
+    const duration = Math.max(0, (Number(e.timestamp) || Date.now()) - (turn.startedAt || Number(e.timestamp) || Date.now()))
+    const limit = contextLimitOf(turn.model, this.cfg)
+    const footer = formatFooter({
+      directory: folder,
+      projectDirectory,
+      branch: await this.branchOf(folder),
+      defaultBranch: await this.defaultBranchOf(folder),
+      durationMs: duration,
+      contextTokens: turn.usage,
+      contextLimit: limit,
+      model: turn.model,
+      agent: null,
+      defaultAgent: null,
+    })
+    await this.post(st, target, footer, { notify: true })
+    await this.pumpPending(st)
+    await this.deliverNextQueued(st, target)
   }
 
-  footer(st, startedAt, model, failed) {
-    const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
-    const elapsed = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`
-    return `-# *${st.home.name} ⋅ ${elapsed} ⋅ 100% ⋅ ${model}${failed ? ' ⋅ failed' : ''}*`
+  // git branch of the conversation's folder, read when the footer is posted.
+  async branchOf(directory) {
+    return new Promise((resolve) => {
+      execFile('git', ['branch', '--show-current'], { cwd: directory, timeout: 5000 }, (err, stdout) => {
+        resolve(err ? null : String(stdout ?? '').trim() || null)
+      })
+    })
+  }
+
+  async defaultBranchOf(directory) {
+    const cached = this.defaultBranches?.get(directory)
+    if (cached) return cached
+    this.defaultBranches ??= new Map()
+    const read = (args) =>
+      new Promise((resolve) => {
+        execFile('git', args, { cwd: directory, timeout: 5000 }, (err, stdout) => resolve(err ? '' : String(stdout ?? '').trim()))
+      })
+    const remoteHead = await read(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+    let value = remoteHead ? remoteHead.replace(/^origin\//, '') : (await read(['for-each-ref', '--format=%(refname:short)', 'refs/heads/main', 'refs/heads/master'])).split('\n')[0] || null
+    this.defaultBranches.set(directory, value)
+    return value
+  }
+
+  // ---- typing --------------------------------------------------------------
+
+  // Kimaki pulses typing every 7s while a thread is busy (effects.ts). The hub
+  // turns a typing event into the busy state and the typing dots.
+  async pulseTyping(st, channelId, force = false) {
+    if (!this.hub || !channelId) return
+    const last = st.typingAt.get(channelId) ?? 0
+    if (!force && Date.now() - last < TYPING_REFRESH_MS - 500) return
+    st.typingAt.set(channelId, Date.now())
+    try {
+      await this.hub.typing(channelId)
+    } catch {
+      /* the next pulse retries */
+    }
+  }
+
+  async pulseTypingIfBusy(st) {
+    if (!this.isBusy(st) || this.isWaiting(st)) return
+    const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+    if (target) await this.pulseTyping(st, target, false)
   }
 
   // ---- posting and the outbox --------------------------------------------
 
-  async post(st, channelId, content) {
+  async post(st, channelId, content, { replyTo = null, notify = false } = {}) {
     const target = await this.broker(st, channelId)
     try {
-      await this.hub.sendMessage(target, content)
-      return true
+      const sent = await this.hub.sendMessage(target, content, { replyTo, flags: notify ? NOTIFY_FLAGS : SILENT_FLAGS })
+      return sent?.id ?? true
     } catch (e) {
       this.queueOutbox(target, content, e)
+      return false
+    }
+  }
+
+  async editPost(st, channelId, messageId, content) {
+    const target = await this.broker(st, channelId)
+    try {
+      await this.hub.editMessage(target, messageId, content)
+      return true
+    } catch (e) {
+      this.logOnce(`edit-${messageId}`, `could not edit a message in ${target}: ${e.message}`)
       return false
     }
   }
@@ -588,6 +938,19 @@ export class Bridge {
     this.markDirty()
   }
 
+  // ---- permission ----------------------------------------------------------
+
+  mayDrive(m) {
+    if (!m?.author) return false
+    return memberMayDrive({
+      ownerId: this.ownerId,
+      userId: m.author.id,
+      isBot: Boolean(m.author.bot),
+      roleIds: isRoleArray(m.member?.roles) ? m.member.roles : [],
+      roles: this.roles,
+    })
+  }
+
   // ---- message delivery ----------------------------------------------------
 
   markSeen(id) {
@@ -615,7 +978,8 @@ export class Bridge {
     if (!this.ownerId) return
     if (this.markSeen(m.id)) return
     if (m.author?.bot) return
-    if (m.author?.id !== this.ownerId) return
+    if (m.type !== undefined && m.type !== 0 && m.type !== 19) return
+    if (!this.mayDrive(m)) return
 
     let st = null
     let info = null
@@ -634,50 +998,185 @@ export class Bridge {
     // the owner so they know where to ask.
     if (info.kind === 'knowledge') return
     if (info.kind === 'worker') {
-      await this.post(st, m.channel_id, '-# worker threads are read-only here; ask firstmate in the project channel and it will relay to this worker.')
+      await this.post(st, m.channel_id, asSubtext('worker threads are read-only here; ask firstmate in the project channel and it will relay to this worker.'))
       return
     }
 
-    const raw = String(m.content ?? '')
-    if (!raw.trim()) return
-    const capped = capText(raw)
-    if (capped.truncated) this.logOnce(`cap-${m.id}`, `message ${m.id} was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
+    const raw = String(m.content ?? '').trim()
+    const attachments = Array.isArray(m.attachments) ? m.attachments : []
+    if (!raw && attachments.length === 0) return
 
+    // Attachments are saved and the model gets their local paths, like Kimaki's
+    // `<dataDir>/attachments/<messageId>/` files.
+    let files = []
+    try {
+      files = await this.saveAttachments(m, attachments)
+    } catch (e) {
+      await this.post(st, m.channel_id, formatError(e.message))
+      return
+    }
+
+    // Kimaki: in a channel every message starts a thread; `queue`/`q` there is
+    // a plain prompt. In a thread the suffix decides.
+    const inThread = Boolean(info.thread)
+    const parsed = inThread ? stripQueueSuffix(raw) : { text: raw, queue: false }
+    if (!parsed.text && files.length === 0) return
+
+    // Check the pane before opening a thread: a refusal belongs under the
+    // owner's own message, and no empty thread should be left behind.
+    if (!inThread) {
+      const check = await this.checkComposer(st)
+      if (!check.ok) {
+        await this.post(st, m.channel_id, formatError(check.error), { replyTo: m.id })
+        return
+      }
+    }
+
+    const conversationId = inThread ? m.channel_id : await this.startThread(st, info, m, parsed.text || 'Kimaki session')
+    if (!conversationId) return
+    const conversationInfo = st.channels.get(conversationId) ?? info
+
+    if (parsed.queue) {
+      // Kimaki only acks a prompt that waits: on an idle thread the queue item
+      // runs at once, exactly like a plain prompt (queue.ts enqueueInput).
+      if (!this.isBusy(st) && this.queueOf(st, conversationId).length === 0) {
+        await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id)
+        return
+      }
+      await this.enqueue(st, conversationId, {
+        text: parsed.text,
+        messageId: m.id,
+        files,
+        ackReplyTo: m.id,
+      })
+      return
+    }
+
+    await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id)
+  }
+
+  // The thread a channel message opens, named after the message (sessions.ts:466).
+  async startThread(st, info, m, nameSeed) {
+    const name = threadNameFor(nameSeed, 80)
+    try {
+      const thread = await this.hub.createThreadFromMessage(m.channel_id, m.id, name).catch(() => this.hub.createThread(m.channel_id, name))
+      if (!thread?.id) return null
+      st.channels.set(thread.id, { ...info, thread: safeLabel(thread.name ?? name), parentId: m.channel_id })
+      if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
+      return thread.id
+    } catch (e) {
+      this.log(`thread create error: ${e.message}`)
+      await this.post(st, m.channel_id, formatError(`could not start a thread: ${e.message}`))
+      return null
+    }
+  }
+
+  async saveAttachments(m, attachments) {
+    if (!attachments.length) return []
+    const saved = []
+    const dir = path.join(this.attachmentsDir, String(m.id))
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    for (const [index, a] of attachments.entries()) {
+      const name = path.basename(String(a.filename ?? a.name ?? `attachment-${index}`)) || `attachment-${index}`
+      if (Number(a.size ?? 0) > MAX_ATTACHMENT_OVER) {
+        saved.push({ name, path: null, tooBig: true })
+        continue
+      }
+      try {
+        const bytes = await this.hub.fetchAttachment(a.url)
+        const file = path.join(dir, `${index}-${name}`)
+        fs.writeFileSync(file, bytes, { mode: 0o600 })
+        saved.push({ name, path: file })
+      } catch (e) {
+        throw new Error(`could not download attachment ${name}: ${e.message}`)
+      }
+    }
+    return saved
+  }
+
+  // The composer may only be typed into when it is provably empty: an
+  // unrecognised screen (a modal, a half-drawn editor) is a refusal, never a
+  // green light. Kimaki has no such check because OpenCode takes an API prompt.
+  async checkComposer(st) {
     if (!this.herdr || !st.firstmatePane) {
-      await this.post(st, m.channel_id, 'firstmate is not running in herdr right now; this message was not sent. Try again once its pane is back.')
-      return
+      return { ok: false, error: 'firstmate is not running in herdr right now; this message was not sent. Try again once its pane is back.' }
     }
-
-    const prefix = this.prefixFor(st, info, m.channel_id)
-    const text = `${prefix}\n${capped.text}`
-
-    // The draft check must fail safe: only a provably empty input line may be
-    // typed into. An unrecognised screen (a modal, a half-drawn editor) is a
-    // refusal, not a green light.
     let screen
     try {
       screen = await this.herdr.agentRead(st.firstmatePane.pane_id, 'visible', 'text')
     } catch (e) {
-      await this.post(st, m.channel_id, `could not read firstmate's input line (${e.message}); not sent.`)
-      return
+      return { ok: false, error: `could not read firstmate's input line (${e.message}); not sent.` }
     }
     const box = inputBox(screen)
-    if (box.kind !== 'empty') {
-      const why =
-        box.kind === 'draft'
-          ? "firstmate's input line already holds unsent text; finish or clear it in the pane, then send again."
-          : "firstmate's input line could not be read as empty (a dialog may be open); the message was not sent."
-      await this.post(st, m.channel_id, why)
-      return
+    if (box.kind === 'draft') return { ok: false, error: "firstmate's input line already holds unsent text; finish or clear it in the pane, then send again." }
+    if (box.kind !== 'empty') return { ok: false, error: "firstmate's input line could not be read as empty (a dialog may be open); the message was not sent." }
+    return { ok: true }
+  }
+
+  // One prompt into the live session.
+  //
+  // Kimaki's model is one session per thread: a message in the running thread
+  // steers it (interrupt, then prompt), while a message in another thread runs
+  // its own session side by side. A firstmate home has one live session, so a
+  // prompt for another conversation waits its turn instead of interrupting and
+  // stealing the current answer; the accepted ⚠ row. Nothing is ever dropped.
+  async deliver(st, info, conversationId, text, files = [], messageId = null) {
+    const capped = capText(text)
+    if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
+
+    const running = this.isBusy(st) ? (st.currentChannelId ?? st.awaiting?.channelId ?? null) : null
+    if (running && running !== conversationId) {
+      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId })
+      this.markDirty()
+      this.log(`${st.home.name}: holding a prompt for ${conversationId} until ${running} finishes`)
+      return true
     }
 
-    try {
-      await this.herdr.agentPrompt(st.firstmatePane.pane_id, text)
-    } catch (e) {
-      await this.post(st, m.channel_id, `herdr did not take the message: ${e.message}`)
-      return
+    const priorAwaiting = st.awaiting
+    st.awaiting = { channelId: conversationId, at: Date.now() }
+
+    const ready = await this.checkComposer(st)
+    if (!ready.ok) {
+      st.awaiting = priorAwaiting
+      await this.post(st, conversationId, formatError(ready.error))
+      return false
     }
-    this.log(`${st.home.name}: delivered owner message to ${m.channel_id}`)
+
+    // The same conversation while it runs: a steer, exactly like Kimaki.
+    if (running && running === conversationId) {
+      try {
+        await this.herdr.agentSendKeys(st.firstmatePane.pane_id, ['esc'])
+        await new Promise((r) => setTimeout(r, INTERRUPT_SETTLE_MS))
+      } catch (e) {
+        this.log(`could not interrupt firstmate: ${e.message}`)
+      }
+      // The interrupt may have opened or closed a dialog: check again, fail safe.
+      const after = await this.checkComposer(st)
+      if (!after.ok) {
+        st.awaiting = priorAwaiting
+        await this.post(st, conversationId, formatError(after.error))
+        return false
+      }
+    }
+
+    const filesLine = files.length
+      ? `\nFiles: ${files.map((f) => (f.path ? `${f.path}${f.tooBig ? ' (too big to attach; read it yourself)' : ''}` : `${f.name} (too big to attach)`)).join(', ')}`
+      : ''
+    const body = `${capped.text}${filesLine}`
+    const prefix = this.prefixFor(st, info, conversationId)
+    try {
+      await this.herdr.agentPrompt(st.firstmatePane.pane_id, `${prefix}\n${body}`)
+    } catch (e) {
+      st.awaiting = priorAwaiting
+      await this.post(st, conversationId, formatError(`herdr did not take the message: ${e.message}`))
+      return false
+    }
+    this.log(`${st.home.name}: delivered a message to ${conversationId}`)
+    const parent = info.parentId ?? (info.thread ? null : conversationId)
+    if (parent && parent !== conversationId) st.lastConversationByChannel.set(parent, conversationId)
+    st.lastChannelId = conversationId
+    await this.pulseTyping(st, conversationId, true)
+    return true
   }
 
   prefixFor(st, info, channelId) {
@@ -688,6 +1187,171 @@ export class Bridge {
     return `${head} · folder ${info.folder ?? st.home.path}]`
   }
 
+  // ---- the queue -----------------------------------------------------------
+
+  queueOf(st, channelId) {
+    let q = st.queues.get(channelId)
+    if (!q) {
+      q = []
+      st.queues.set(channelId, q)
+    }
+    return q
+  }
+
+  // Kimaki's queue ack: a reply to the message with its position, and the
+  // "Queued message sent" reply when it starts.
+  async enqueue(st, channelId, { text, messageId, files = [], ackReplyTo = null }) {
+    const q = this.queueOf(st, channelId)
+    const item = { id: `${messageId ?? Date.now()}-${q.length}`, text, messageId, files, ackId: null }
+    q.push(item)
+    const ack = queueAck({ position: q.length })
+    const posted = await this.post(st, channelId, ack, { replyTo: ackReplyTo })
+    item.ackId = typeof posted === 'string' ? posted : null
+    this.markDirty()
+    return item
+  }
+
+  async deliverNextQueued(st, channelId) {
+    const q = this.queueOf(st, channelId)
+    if (q.length === 0) return
+    if (this.isBusy(st) || this.isWaiting(st)) return
+    const item = q.shift()
+    if (!item) return
+    this.markDirty()
+    if (item.ackId) await this.editPost(st, channelId, item.ackId, QUEUED_ACK)
+    // A prompt without a Discord message keeps its echo; otherwise the reply marks the start.
+    await this.post(st, channelId, QUEUED_SENT, { replyTo: item.messageId })
+    const info = await this.resolveChannel(st, channelId)
+    if (info) await this.deliver(st, info, channelId, item.text, item.files, item.messageId)
+  }
+
+  // Held cross-thread prompts, typed one at a time as the session goes idle.
+  async pumpPending(st) {
+    if (!st.pending.length) return
+    if (this.isBusy(st) || this.isWaiting(st)) return
+    const next = st.pending.shift()
+    this.markDirty()
+    const info = await this.resolveChannel(st, next.channelId)
+    if (!info) return
+    await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId)
+  }
+
+  async flushQueues(st) {
+    for (const [channelId, q] of st.queues) {
+      if (q.length === 0) continue
+      if (this.isBusy(st)) return
+      const info = await this.resolveChannel(st, channelId)
+      if (!info) continue
+      await this.deliverNextQueued(st, channelId)
+      return
+    }
+  }
+
+  // ---- queue edits, deletes and /clear-queue ------------------------------
+
+  queuedItemFor(st, messageId) {
+    for (const [channelId, q] of st.queues) {
+      const item = q.find((candidate) => candidate.messageId === messageId)
+      if (item) return { channelId, item, queue: q }
+    }
+    return null
+  }
+
+  async onMessageDelete(m) {
+    if (!m?.id) return
+    for (const st of this.homes.values()) {
+      const hit = this.queuedItemFor(st, m.id)
+      if (!hit) continue
+      hit.queue.splice(hit.queue.indexOf(hit.item), 1)
+      this.markDirty()
+      if (hit.item.ackId) await this.editPost(st, hit.channelId, hit.item.ackId, REMOVED_FROM_QUEUE)
+      return
+    }
+  }
+
+  // Kimaki re-queues an edited prompt at the end (ingress.ts MessageUpdate).
+  async onMessageUpdate(m) {
+    if (!m?.id || m.author?.bot) return
+    if (m.content === undefined) return
+    for (const st of this.homes.values()) {
+      const hit = this.queuedItemFor(st, m.id)
+      if (!hit) continue
+      if (!this.mayDrive(m)) return
+      hit.queue.splice(hit.queue.indexOf(hit.item), 1)
+      if (hit.item.ackId) await this.editPost(st, hit.channelId, hit.item.ackId, REMOVED_FROM_QUEUE)
+      const text = stripQueueSuffix(String(m.content ?? '')).text
+      if (!text) return
+      let files = hit.item.files
+      try {
+        files = await this.saveAttachments(m, Array.isArray(m.attachments) ? m.attachments : [])
+      } catch {
+        /* keep the old files */
+      }
+      await this.enqueue(st, hit.channelId, { text, messageId: m.id, files, ackReplyTo: m.id })
+      return
+    }
+  }
+
+  async clearQueue(st, channelId, position = null) {
+    const q = this.queueOf(st, channelId)
+    const targets = position ? q.slice(position - 1, position) : q.slice()
+    for (const item of targets) q.splice(q.indexOf(item), 1)
+    for (const item of targets) {
+      if (item.ackId) await this.editPost(st, channelId, item.ackId, REMOVED_FROM_QUEUE)
+    }
+    this.markDirty()
+    return { cleared: targets.map((item) => item.text) }
+  }
+
+  // /abort: stop the run, drop the queue and cancel pending UI, like prompt.ts abort.
+  async abortConversation(st, channelId) {
+    if ((st.currentChannelId ?? st.awaiting?.channelId) === channelId) {
+      if (!this.herdr || !st.firstmatePane) throw new Error('firstmate is not running in herdr right now')
+      try {
+        await this.herdr.agentSendKeys(st.firstmatePane.pane_id, ['esc'])
+      } catch (e) {
+        throw new Error(`could not stop the run: ${e.message}`)
+      }
+      st.turn = null
+      st.currentChannelId = null
+      st.awaiting = null
+    }
+    const held = st.pending.filter((p) => p.channelId === channelId)
+    st.pending = st.pending.filter((p) => p.channelId !== channelId)
+    const cleared = await this.clearQueue(st, channelId)
+    return { cleared: [...held.map((p) => p.text), ...cleared.cleared] }
+  }
+
+  // ---- interactions --------------------------------------------------------
+
+  async onInteraction(interaction) {
+    // Type 2 is an application command, type 3 a button or select menu.
+    if (!interaction || (interaction.type !== 2 && interaction.type !== 3)) return
+    await handleInteraction(this, interaction)
+  }
+
+  // Where a command runs: the conversation thread of one of this bridge's channels.
+  async commandTarget(interaction) {
+    for (const st of this.homes.values()) {
+      const info = await this.resolveChannel(st, interaction.channel_id)
+      if (!info) continue
+      if (info.kind === 'knowledge' || info.kind === 'worker') return { st, info, error: 'Use this command in a session thread' }
+      if (!info.thread) return { st, info, error: 'Use this command in a session thread' }
+      return { st, info, channelId: interaction.channel_id }
+    }
+    return null
+  }
+
+  interactionMayDrive(interaction) {
+    return memberMayDrive({
+      ownerId: this.ownerId,
+      userId: interaction.member?.user?.id ?? interaction.user?.id ?? null,
+      isBot: Boolean((interaction.member?.user ?? interaction.user)?.bot),
+      roleIds: isRoleArray(interaction.member?.roles) ? interaction.member.roles : [],
+      roles: this.roles,
+    })
+  }
+
   // ---- catch-up after a reconnect or a bridge restart ---------------------
 
   async catchUp() {
@@ -695,7 +1359,7 @@ export class Bridge {
     const first = this.firstConnect && !this.hadState
     for (const st of this.homes.values()) {
       for (const [id, info] of st.channels) {
-        if (info.kind === 'worker') continue
+        if (info.kind === 'worker' || info.kind === 'knowledge') continue
         let messages
         try {
           messages = await this.hub.getMessages(id, { limit: 50 })
@@ -724,29 +1388,38 @@ export class Bridge {
   // ---- knowledge view ------------------------------------------------------
 
   async refreshKnowledge(st) {
+    // A refused view (a message this bot may not edit, a deleted channel) must
+    // not be retried on every poll: back off, then post instead of editing.
+    if (Date.now() < st.knowledgeRetryAt) return
     const view = knowledgeView(st.home)
     if (st.knowledgeStamp === view.stamp && Object.keys(st.knowledgeMessageIds).length === view.items.length) return
     st.knowledgeStamp = view.stamp
     if (!st.knowledgeAdopted) await this.adoptKnowledge(st, view)
+    let failed = false
     for (const item of view.items) {
       const content = `${item.title}\n\`\`\`\n${item.body}\n\`\`\``
       const prevId = st.knowledgeMessageIds[item.id]
       try {
         if (prevId) {
-          await this.hub.rest('PATCH', `/channels/${st.knowledgeChannelId}/messages/${prevId}`, { content })
+          await this.hub.editMessage(st.knowledgeChannelId, prevId, content)
         } else {
-          const sent = await this.hub.sendMessage(st.knowledgeChannelId, content)
+          const sent = await this.hub.sendMessage(st.knowledgeChannelId, content, { flags: SILENT_FLAGS })
           st.knowledgeMessageIds[item.id] = sent.id
         }
       } catch (e) {
-        this.log(`knowledge update error (${item.id}): ${e.message}`)
-        if (prevId) {
-          // The message is gone (channel recreated): post the view again.
-          delete st.knowledgeMessageIds[item.id]
-          st.knowledgeAdopted = false
-          st.knowledgeStamp = null
-        }
+        failed = true
+        this.logOnce(`knowledge-${item.id}`, `knowledge update error (${item.id}): ${e.message}`)
+        // The message is gone or is not this bot's to edit: post a fresh one
+        // instead of retrying the refused request forever.
+        if (prevId) delete st.knowledgeMessageIds[item.id]
       }
+    }
+    if (failed) {
+      st.knowledgeAttempts = Math.min((st.knowledgeAttempts ?? 0) + 1, 8)
+      st.knowledgeRetryAt = Date.now() + Math.min(5_000 * 2 ** (st.knowledgeAttempts - 1), 300_000)
+    } else {
+      st.knowledgeAttempts = 0
+      st.knowledgeRetryAt = 0
     }
   }
 
@@ -765,7 +1438,14 @@ export class Bridge {
     st.knowledgeAdopted = true
     const ordered = [...(messages || [])].reverse()
     for (const item of view.items) {
-      const hit = ordered.find((m) => m.author?.bot === true && typeof m.content === 'string' && m.content.startsWith(`${item.title}\n`))
+      // Only a message this bot may edit: another bot's message answers 403.
+      const hit = ordered.find(
+        (m) =>
+          m.author?.bot === true &&
+          (!this.hub.userId || m.author?.id === this.hub.userId) &&
+          typeof m.content === 'string' &&
+          m.content.startsWith(`${item.title}\n`),
+      )
       if (hit) st.knowledgeMessageIds[item.id] = hit.id
     }
   }
@@ -773,6 +1453,8 @@ export class Bridge {
   // ---- workers -------------------------------------------------------------
 
   async refreshWorkers(st, panes) {
+    const firstScan = st.workersReady !== true
+    st.workersReady = true
     const summary = readHomeSummary(st.home.path)
     if (!summary) return
     const byPane = new Map(panes.map((p) => [p.pane_id, p]))
@@ -783,19 +1465,26 @@ export class Bridge {
       let prev = st.workers.get(w.id)
       let threadId = prev?.threadId ?? null
       if (!threadId) {
-        threadId = await this.findOrCreateThread(channelId, `worker:${w.id}`)
+        threadId = await this.findOrCreateThread(channelId, w.title ? threadNameFor(w.title, 80) : `worker:${w.id}`)
       }
       if (!threadId) continue
       if (!prev) {
-        // A restart must not repost the same line: adopt the thread's last one.
-        prev = { lastLine: await this.lastThreadLine(threadId) }
+        // A restart must not repost the same line: adopt what is already running.
+        prev = { lastLine: await this.lastThreadLine(threadId), started: firstScan }
+        if (!firstScan) {
+          // Kimaki shows a subagent starting in the conversation it works for;
+          // the last conversation thread of the project is that place here.
+          prev.started = true
+          const where = st.lastConversationByChannel.get(channelId) ?? channelId
+          await this.post(st, where, formatToolLine({ name: 'subagent', input: { agent: w.title ?? w.id, description: w.kind ?? 'worker' } }))
+        }
       }
       const stateLine = workerLine(w)
       if (prev.lastLine !== stateLine) {
         const sent = await this.post(st, threadId, stateLine)
-        if (sent === true) prev.lastLine = stateLine
+        if (sent) prev.lastLine = stateLine
       }
-      st.workers.set(w.id, { ...w, threadId, lastLine: prev.lastLine })
+      st.workers.set(w.id, { ...w, threadId, channelId, lastLine: prev.lastLine, started: prev.started })
       st.workerThreads.add(threadId)
       // Register the thread as a read-only worker surface for good.
       st.channels.set(threadId, { name: `worker:${w.id}`, kind: 'worker' })
@@ -807,6 +1496,11 @@ export class Bridge {
         if (prev.threadId) {
           st.workerThreads.add(prev.threadId)
           st.channels.set(prev.threadId, { name: `worker:${id}`, kind: 'worker' })
+        }
+        // Kimaki's background subagent closes with one line in the conversation.
+        if (prev.channelId) {
+          const where = st.lastConversationByChannel.get(prev.channelId) ?? prev.channelId
+          await this.post(st, where, formatSubagentFinished({ agent: prev.title ?? id, description: prev.kind ?? 'worker' }))
         }
       }
     }
@@ -825,7 +1519,7 @@ export class Bridge {
     // Prefer the repo/project named in the summary.
     if (w.repo) {
       for (const [id, info] of st.channels) {
-        if (info.name === w.repo && info.kind === 'project') return id
+        if (info.name === w.repo && info.kind === 'project' && !info.thread) return id
       }
     }
     // Else the worker pane's working directory.
@@ -834,12 +1528,12 @@ export class Bridge {
       if (pane) {
         const dirs = [pane.cwd, pane.foreground_cwd].filter(Boolean)
         for (const [id, info] of st.channels) {
-          if (info.folder && dirs.some((d) => sameDir(String(d).replace(/\/+$/, ''), info.folder))) return id
+          if (info.folder && !info.thread && dirs.some((d) => sameDir(String(d).replace(/\/+$/, ''), info.folder))) return id
         }
         // A worktree path often contains the project name.
         for (const d of dirs) {
           for (const [id, info] of st.channels) {
-            if (info.project && String(d).includes(`/${info.project}`)) return id
+            if (info.project && !info.thread && String(d).includes(`/${info.project}`)) return id
           }
         }
       }
@@ -851,8 +1545,13 @@ export class Bridge {
     try {
       const threads = await this.hub.listThreads(this.guildId, channelId)
       const existing = (threads || []).find((t) => t.name === name)
-      if (existing) return existing.id
-      const thread = await this.hub.rest('POST', `/channels/${channelId}/threads`, { name })
+      if (existing) {
+        if (this.ownerId) await this.hub.addThreadMember(existing.id, this.ownerId).catch(() => undefined)
+        return existing.id
+      }
+      const thread = await this.hub.createThread(channelId, name)
+      // The owner only sees a thread of which they are a member (sessions.ts adds them too).
+      if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
       return thread.id
     } catch (e) {
       this.log(`thread create error (${name}): ${e.message}`)
@@ -868,6 +1567,43 @@ function newerId(a, b) {
   const sb = String(b ?? '')
   if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) return BigInt(sa) > BigInt(sb)
   return sa > sb
+}
+
+// The newest firstmate status line of a home that needs the captain. A task
+// status is a file of `state` lines; only a fresh `blocked`/`needs-decision`
+// hold is a question, and it reads as one in the thread.
+export function readHomeStatus(homePath, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+  const dir = path.join(homePath, 'state')
+  let files = []
+  try {
+    files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.status'))
+      .map((f) => ({ f, at: fs.statSync(path.join(dir, f)).mtimeMs }))
+  } catch {
+    return null
+  }
+  files.sort((a, b) => b.at - a.at)
+  for (const { f, at } of files.slice(0, 5)) {
+    if (now - at > maxAgeMs) continue
+    let text = ''
+    try {
+      text = fs.readFileSync(path.join(dir, f), 'utf8')
+    } catch {
+      continue
+    }
+    const line = text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .at(-1)
+    if (!line) continue
+    const hold = /^(blocked|needs-decision)\b\s*(?:\[[^\]]*\])?\s*:?\s*(.*)$/i.exec(line)
+    if (!hold) return null
+    const body = hold[2].trim()
+    return `status: the home needs a decision${body ? `: ${body.slice(0, 200)}` : ''}`
+  }
+  return null
 }
 
 // ---- home summary (schema fm-secondmate-home-summary.v1) -------------------

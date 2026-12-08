@@ -77,6 +77,12 @@ export function parseLine(line) {
   if (type === 'session') {
     return { type: 'session', cwd: v.cwd ?? null }
   }
+  if (type === 'model_change') {
+    return { type, provider: v.provider ?? null, modelId: v.modelId ?? null, timestamp: v.timestamp ?? null }
+  }
+  if (type === 'compaction') {
+    return { type, summary: v.summary ?? '', timestamp: v.timestamp ?? null }
+  }
   if (type !== 'message') return { type: type || 'other' }
   const m = v.message
   if (!m || !m.role) return { type: 'message', role: 'other' }
@@ -110,10 +116,22 @@ export function parseLine(line) {
       model: m.model ?? null,
       provider: m.provider ?? null,
       stopReason: m.stopReason ?? null,
+      errorMessage: m.errorMessage ?? null,
+      usage: m.usage ?? null,
+      thinkingLevel: m.thinkingLevel ?? null,
+      timestamp: m.timestamp ?? v.timestamp ?? null,
+      durationMs: m.durationMs ?? null,
     }
   }
   if (m.role === 'user') {
-    return { type: 'message', role: 'user', id: v.id, parentId: v.parentId ?? null, text: textOf(m.content) }
+    return {
+      type: 'message',
+      role: 'user',
+      id: v.id,
+      parentId: v.parentId ?? null,
+      text: textOf(m.content),
+      timestamp: m.timestamp ?? v.timestamp ?? null,
+    }
   }
   if (m.role === 'toolResult' || m.role === 'tool_result') {
     return {
@@ -121,9 +139,11 @@ export function parseLine(line) {
       role: 'toolResult',
       id: v.id,
       parentId: v.parentId ?? null,
+      toolCallId: m.toolCallId ?? null,
       toolName: m.toolName ?? null,
       isError: !!m.isError,
       text: textOf(m.content),
+      timestamp: m.timestamp ?? v.timestamp ?? null,
     }
   }
   return { type: 'message', role: m.role }
@@ -133,20 +153,23 @@ export function parseLine(line) {
 // entry appended since the previous read. It also notices the file being
 // replaced (a new session) and resets to the new file's end.
 export class SessionReader {
-  constructor(path, { startAtEnd = true } = {}) {
+  // `startAt` resumes a reader exactly where a previous process stopped (the
+  // bridge persists it), so entries written while the bridge was down are read.
+  constructor(path, { startAtEnd = true, startAt = null } = {}) {
     this.path = path
     this.offset = 0
     this.partial = Buffer.alloc(0)
     this.ready = false
     this.cwd = null
-    this._init(startAtEnd)
+    this._init(startAtEnd, startAt)
   }
 
-  _init(startAtEnd) {
+  _init(startAtEnd, startAt = null) {
     try {
       const st = fs.statSync(this.path)
       this.ino = st.ino
-      this.offset = startAtEnd ? st.size : 0
+      const resume = Number.isFinite(startAt) && startAt >= 0 && startAt <= st.size ? startAt : null
+      this.offset = resume ?? (startAtEnd ? st.size : 0)
       this.partial = Buffer.alloc(0)
       this.ready = true
     } catch {
@@ -217,6 +240,30 @@ export class SessionReader {
   }
 }
 
+// The Pi session id from the file's header line, for /session-id. Cheap and
+// cached: the header is the first line and never changes.
+const HEADER_IDS = new Map()
+export function sessionIdOf(path) {
+  if (HEADER_IDS.has(path)) return HEADER_IDS.get(path)
+  let id = null
+  try {
+    const fd = fs.openSync(path, 'r')
+    try {
+      const buf = Buffer.alloc(4096)
+      const n = fs.readSync(fd, buf, 0, buf.length, 0)
+      const first = buf.subarray(0, n).toString('utf8').split('\n')[0]
+      const v = JSON.parse(first)
+      if (v && v.type === 'session' && typeof v.id === 'string') id = v.id
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    id = null
+  }
+  HEADER_IDS.set(path, id)
+  return id
+}
+
 // A single reader that skips whatever is already in the file and only returns
 // entries appended afterwards.
 export function tailSession(path) {
@@ -271,7 +318,20 @@ export function lastTurnInfo(path, { maxBytes = 512 * 1024 } = {}) {
         break
       }
     }
-    return { last, lastUser }
+    // The last entry of the turn that the last user prompt opened: a trailing
+    // tool result still belongs to an open turn.
+    let lastAfterUser = null
+    if (lastUser) {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const t = lines[i].trim()
+        if (!t) continue
+        const e = parseLine(t)
+        if (e?.type !== 'message') continue
+        if (e.role === 'user') break
+        if (!lastAfterUser) lastAfterUser = e
+      }
+    }
+    return { last, lastUser, lastAfterUser }
   } catch {
     return { last: null, lastUser: null }
   } finally {
