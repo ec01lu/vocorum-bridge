@@ -383,6 +383,31 @@ test('/abort in another thread leaves the running thread alone', async () => {
   await sleep(300)
 })
 
+test('a refused steer leaves the session free once the turn ends', async () => {
+  const alpha = await channel('alpha')
+  const running = await threadFor(alpha.id, 'what is the state of alpha?')
+  await owner.send(running.id, 'a turn to steer')
+  await waitFor(() => /a turn to steer$/.test(fake.prompts.at(-1).text), { what: 'the running prompt' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Steer me.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await messages(running.id)).some((m) => m.content === 'Steer me.'), { what: 'the running turn' })
+
+  fake.setScreen('default:w1:p1', screen({ draft: 'unsent thought' }))
+  try {
+    await owner.send(running.id, 'a refused steer')
+    await waitFor(async () => (await messages(running.id)).some((m) => m.content.includes('already holds unsent text')), { what: 'the refusal' })
+  } finally {
+    fake.setScreen('default:w1:p1', screen())
+  }
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Done steering.' }))
+  await waitFor(async () => (await messages(running.id)).some((m) => m.content === 'Done steering.'), { what: 'the end of the turn' })
+
+  const before = fake.prompts.length
+  await owner.send(alpha.id, 'right after a refused steer')
+  await waitFor(() => fake.prompts.length > before, { what: 'the next prompt', timeout: 5000 })
+  await closeLastPrompt()
+})
+
 test('/queue and /clear-queue work in a thread with Kimaki\'s acks', async () => {
   const beta = await channel('beta')
   await owner.send(beta.id, 'command queue test')

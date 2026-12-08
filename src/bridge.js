@@ -612,7 +612,6 @@ export class Bridge {
     if (st.awaiting && Date.now() - st.awaiting.at > PROMPT_SEEN_MS && st.firstmatePane?.agent_status !== 'working') {
       this.log(`${st.home.name}: no session entry for the prompt to ${st.awaiting.channelId}; releasing it`)
       st.awaiting = null
-      if (!st.turn) st.currentChannelId = null
     }
     if (st.knowledgeChannelId) await this.refreshKnowledge(st)
     await this.refreshWorkers(st, panes)
@@ -692,7 +691,7 @@ export class Bridge {
 
   // An open turn, or a pane still working before the first entry appears.
   isBusy(st) {
-    if (st.turn || st.currentChannelId) return true
+    if (st.turn || st.currentChannelId || st.awaiting) return true
     const status = st.firstmatePane?.agent_status
     return status === 'working'
   }
@@ -797,7 +796,7 @@ export class Bridge {
   async finish(st, e) {
     const turn = st.turn
     const target = turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
-    st.currentChannelId = st.awaiting?.channelId ?? null
+    st.currentChannelId = null
     st.turn = null
     st.pendingTools.clear()
     this.markDirty()
@@ -1125,7 +1124,7 @@ export class Bridge {
     const capped = capText(text)
     if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
 
-    const running = st.currentChannelId && this.isBusy(st) ? st.currentChannelId : null
+    const running = this.isBusy(st) ? (st.currentChannelId ?? st.awaiting?.channelId ?? null) : null
     if (running && running !== conversationId) {
       st.pending.push({ channelId: conversationId, text: capped.text, files, messageId })
       this.markDirty()
@@ -1134,17 +1133,11 @@ export class Bridge {
     }
 
     const priorAwaiting = st.awaiting
-    st.currentChannelId = conversationId
     st.awaiting = { channelId: conversationId, at: Date.now() }
-    const release = () => {
-      if (running === conversationId) return
-      st.awaiting = priorAwaiting
-      if (!st.turn && st.currentChannelId === conversationId) st.currentChannelId = priorAwaiting?.channelId ?? null
-    }
 
     const ready = await this.checkComposer(st)
     if (!ready.ok) {
-      release()
+      st.awaiting = priorAwaiting
       await this.post(st, conversationId, formatError(ready.error))
       return false
     }
@@ -1160,7 +1153,7 @@ export class Bridge {
       // The interrupt may have opened or closed a dialog: check again, fail safe.
       const after = await this.checkComposer(st)
       if (!after.ok) {
-        release()
+        st.awaiting = priorAwaiting
         await this.post(st, conversationId, formatError(after.error))
         return false
       }
@@ -1174,7 +1167,7 @@ export class Bridge {
     try {
       await this.herdr.agentPrompt(st.firstmatePane.pane_id, `${prefix}\n${body}`)
     } catch (e) {
-      release()
+      st.awaiting = priorAwaiting
       await this.post(st, conversationId, formatError(`herdr did not take the message: ${e.message}`))
       return false
     }
@@ -1312,7 +1305,7 @@ export class Bridge {
 
   // /abort: stop the run, drop the queue and cancel pending UI, like prompt.ts abort.
   async abortConversation(st, channelId) {
-    if (st.currentChannelId === channelId) {
+    if ((st.currentChannelId ?? st.awaiting?.channelId) === channelId) {
       if (!this.herdr || !st.firstmatePane) throw new Error('firstmate is not running in herdr right now')
       try {
         await this.herdr.agentSendKeys(st.firstmatePane.pane_id, ['esc'])
