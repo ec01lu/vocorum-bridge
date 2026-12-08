@@ -72,8 +72,8 @@ function toolResult({ id, isError = false, text = 'ok', name = 'bash' }) {
   return line({ type: 'message', id: `r${Math.random().toString(36).slice(2)}`, timestamp: Date.now(), message: { role: 'toolResult', toolCallId: id, toolName: name, isError, content: [{ type: 'text', text }] } })
 }
 
-function userEntry(text) {
-  return line({ type: 'message', id: `u${Math.random().toString(36).slice(2)}`, timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() } })
+function userEntry(text, ts = Date.now()) {
+  return line({ type: 'message', id: `u${Math.random().toString(36).slice(2)}`, timestamp: ts, message: { role: 'user', content: [{ type: 'text', text }], timestamp: ts } })
 }
 
 // Pi records every typed prompt before it answers; close it so the next test starts idle.
@@ -245,7 +245,7 @@ test('a turn is mirrored as Kimaki\'s lines: text per step, tool line, footer', 
   const alpha = await channel('alpha')
   const thread = await threadFor(alpha.id, 'what is the state of alpha?')
   const startedAt = Date.now()
-  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text, startedAt))
   fs.appendFileSync(sessionFile, assistantEntry({ text: 'Checking the build.', tool: {}, stopReason: 'toolUse', ts: startedAt }))
   const banner = await waitFor(async () => (await messages(thread.id)).find((m) => /^-# \*using /.test(m.content)), { what: 'the banner' })
   assert.equal(banner.content, '-# *using anthropic/claude-sonnet-5-5 ⋅ pi*')

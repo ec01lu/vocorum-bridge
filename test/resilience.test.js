@@ -49,10 +49,33 @@ function userEntry(text) {
 }
 
 // Pi records every typed prompt before it answers; close it so the next test starts idle.
+// The bridge is connected, nothing is waiting in the outbox and the live
+// session is idle: every later assertion can rely on a settled pipeline.
+async function settled() {
+  await waitFor(() => bridge.hub?.ws?.readyState === 1, { what: 'the hub socket', timeout: 20_000 })
+  await waitFor(() => bridge.outbox.length === 0, { what: 'the outbox to drain', timeout: 20_000 })
+  await waitFor(
+    () => {
+      const st = [...bridge.homes.values()][0]
+      return st && !st.currentChannelId && !st.turn && !st.awaiting
+    },
+    { what: 'an idle session', timeout: 20_000 },
+  )
+}
+
+// Finish the delivered prompt in the session and wait until the bridge is idle,
+// rather than sleeping a fixed time: the next test's message must not be held
+// behind this turn (the one live session is serialised).
 async function closeLastPrompt() {
   fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
   fs.appendFileSync(sessionFile, assistantEntry('', 'aborted'))
-  await sleep(400)
+  await waitFor(
+    () => {
+      const st = [...bridge.homes.values()][0]
+      return st && !st.currentChannelId && !st.turn && !st.awaiting
+    },
+    { what: 'the session to go idle', timeout: 15_000 },
+  )
 }
 
 function makeCfg() {
@@ -136,7 +159,7 @@ test('a herdr restart is recovered without a bridge restart', async () => {
   fake = await startFakeHerdr({ socket: socketPath })
   fake.addPane(fakePane({ paneId: 'default:w1:p1', cwd: home, sessionPath: sessionFile }))
   fake.setScreen('default:w1:p1', screen())
-  await waitFor(() => bridge.herdr && logs.filter((l) => /herdr connected at/.test(l)).length >= 2, { what: 'herdr reconnection' })
+  await waitFor(() => bridge.herdr && logs.filter((l) => /herdr connected at/.test(l)).length >= 2, { what: 'herdr reconnection', timeout: 20_000 })
   const alpha = await channel('alpha')
   await owner.send(alpha.id, 'delivered after a herdr restart')
   await waitFor(() => fake.prompts.some((p) => /delivered after a herdr restart/.test(p.text)), { what: 'delivery after the herdr restart' })
@@ -177,6 +200,9 @@ test('the bridge waits for the hub instead of exiting when it starts first', asy
   await hub.restart()
   await started
   assert.ok(waiting.some((l) => /gateway connected/.test(l)))
+  // Only one bridge may drive the home: a second one would open the same
+  // threads and post the same answers twice.
+  await early.stop()
 })
 
 test('a message sent while the bridge is down is delivered when it starts', async () => {
@@ -186,10 +212,12 @@ test('a message sent while the bridge is down is delivered when it starts', asyn
   bridge = await startBridge()
   await waitFor(() => fake.prompts.some((p) => /sent while the bridge was down/.test(p.text)), { what: 'catch-up delivery' })
   await closeLastPrompt()
+  await settled()
 })
 
 test('a wedged herdr prompt says so in the channel instead of swallowing the message', async () => {
   const alpha = await channel('alpha')
+  await settled()
   fake.holdPrompts(true)
   const count = (await messages(alpha.id)).length
   await owner.send(alpha.id, 'this prompt will hang')
@@ -201,7 +229,7 @@ test('a wedged herdr prompt says so in the channel instead of swallowing the mes
   const all = await waitFor(async () => {
     const msgs = await messages(thread.id)
     return msgs.some((m) => /herdr did not take the message/.test(m.content)) ? msgs : null
-  }, { what: 'the timeout note' })
+  }, { what: 'the timeout note', timeout: 20_000 })
   assert.ok(all.some((m) => m.content.startsWith('-# ✗ herdr did not take the message')))
   assert.ok(!(await messages(alpha.id)).some((m) => m.author.bot), 'the channel keeps only the launcher message')
   fake.releasePrompts()
