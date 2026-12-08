@@ -11,7 +11,7 @@
 // The hub is Discord-compatible: commands are guild-scoped, and using one
 // sends INTERACTION_CREATE to this bot.
 import { asSubtext, formatDuration, formatError, truncate } from './render.js'
-import { formatCleared } from './queue.js'
+import { formatCleared, formatEcho } from './queue.js'
 
 const STRING = 3
 const INTEGER = 4
@@ -38,28 +38,37 @@ export const COMMANDS = [
   },
   { name: 'context-usage', description: 'Show token usage, context window percentage and whether the session is working', type: 1 },
   { name: 'session-id', description: 'Show the session ID of this thread and how to open it', type: 1 },
-  {
-    name: 'verbosity',
-    description: 'Set what the bot shows in this channel',
-    type: 1,
-    options: [
-      {
-        type: STRING,
-        name: 'level',
-        description: 'What to show in this channel',
-        required: true,
-        choices: [
-          { name: 'Text and tools', value: 'tools' },
-          { name: 'Text only', value: 'text' },
-        ],
-      },
-    ],
-  },
+  { name: 'verbosity', description: 'Set what the bot shows in this channel', type: 1 },
 ]
 
 const VERBOSITY_TEXT = {
   tools: 'Text, edits and tools with side effects. Hides reads and searches.',
   text: 'Text, file edits and errors. Hides the other tools.',
+}
+
+const VERBOSITY_PREFIX = 'verbosity:'
+
+// Kimaki's select menu (preference-commands.ts verbosityMenu).
+function verbosityMenu(channelId, current) {
+  return {
+    content: `**Verbosity**\nCurrent: \`${current}\``,
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: `${VERBOSITY_PREFIX}${channelId}`,
+            placeholder: 'Select verbosity',
+            options: [
+              { label: 'Text and tools', value: 'tools', description: VERBOSITY_TEXT.tools, default: current === 'tools' },
+              { label: 'Text only', value: 'text', description: VERBOSITY_TEXT.text, default: current === 'text' },
+            ],
+          },
+        ],
+      },
+    ],
+  }
 }
 
 function option(interaction, name) {
@@ -115,8 +124,14 @@ async function queueCommand(bridge, interaction, target) {
   }
   const username = interaction.member?.user?.username ?? interaction.user?.username ?? 'user'
   // The visible reply stands in for the user message: the ack points at it.
-  const reply = await bridge.hub.respondInteraction(interaction, `-# » **${username}:** ${text}`)
-  const replyId = reply?.id ?? (await bridge.hub.getMessages(channelId, { limit: 1 }))?.[0]?.id ?? null
+  await bridge.hub.respondInteraction(interaction, formatEcho({ username, text }))
+  const replyId = (await bridge.hub.getMessages(channelId, { limit: 1 }))?.[0]?.id ?? null
+  // On an idle thread Kimaki runs the prompt at once, with no queue acks.
+  if (!bridge.isBusy(st) && bridge.queueOf(st, channelId).length === 0) {
+    const info = await bridge.resolveChannel(st, channelId)
+    if (info) await bridge.deliver(st, info, channelId, text, [], replyId)
+    return
+  }
   await bridge.enqueue(st, channelId, { text, messageId: replyId, ackReplyTo: replyId })
 }
 
@@ -159,7 +174,8 @@ async function contextUsageCommand(bridge, interaction, target) {
   const { st, channelId } = target
   const usage = st.lastUsage
   const busy = bridge.isBusy(st)
-  const ago = (at) => formatDuration(Math.max(0, Date.now() - at))
+  const now = Date.now()
+  const ago = (at) => formatDuration(Math.max(0, now - at))
   const lines = []
   if (!usage || !usage.tokens) {
     lines.push('Token usage not available for this session yet')
@@ -173,7 +189,12 @@ async function contextUsageCommand(bridge, interaction, target) {
     )
     if (usage.model) lines.push(`**Model:** ${usage.model.providerID}/${usage.model.id}`)
   }
-  lines.push(busy ? `**Status:** running for ${ago(st.turn?.startedAt ?? usage?.at ?? Date.now())}` : `**Status:** idle${usage?.at ? ` for ${ago(usage.at)}` : ''}`)
+  lines.push(
+    busy
+      ? `**Status:** running for ${ago(st.turn?.startedAt ?? usage?.at ?? now)}`
+      : `**Status:** idle${usage?.at ? ` for ${ago(usage.at)}` : ''}`,
+  )
+  if (busy && st.lastActivityAt) lines.push(`**Last activity:** ${ago(st.lastActivityAt)} ago, ${st.lastActivity || 'a step'}`)
   await bridge.hub.respondInteraction(interaction, lines.join('\n'))
 }
 
@@ -194,19 +215,32 @@ async function sessionIdCommand(bridge, interaction, target) {
 
 async function verbosityCommand(bridge, interaction, target) {
   const { st, channelId } = target
-  const level = String(option(interaction, 'level') ?? '').trim()
-  if (!VERBOSITY_TEXT[level]) {
-    await bridge.hub.respondInteraction(interaction, ephemeral('Pass `tools` or `text`'))
+  const key = bridge.parentChannelId(st, channelId)
+  const current = bridge.verbosityOf(st, channelId)
+  await bridge.hub.respondInteraction(interaction, verbosityMenu(key, current))
+}
+
+// The menu answers in place, like Kimaki's handleVerbositySelect.
+async function verbositySelected(bridge, interaction, st, channelId) {
+  const level = String((interaction.data?.values ?? [])[0] ?? '')
+  if (!VERBOSITY_TEXT[level]) return
+  const customId = String(interaction.data?.custom_id ?? '')
+  const key = bridge.parentChannelId(st, channelId)
+  if (customId.slice(VERBOSITY_PREFIX.length) !== key) {
+    await bridge.hub.updateInteractionMessage(interaction, ephemeral('Run /verbosity in the target channel').content)
     return
   }
-  const key = bridge.parentChannelId(st, channelId)
   const now = bridge.verbosityOf(st, channelId)
   if (now === level) {
-    await bridge.hub.respondInteraction(interaction, `Verbosity is already \`${level}\` for this channel.`)
+    await bridge.hub.updateInteractionMessage(interaction, `Verbosity is already \`${level}\` for this channel.`)
     return
   }
   st.verbosity.set(key, level)
-  await bridge.hub.respondInteraction(interaction, `Verbosity set to \`${level}\` for this channel.\n${VERBOSITY_TEXT[level]}\nApplies immediately, including active sessions.`)
+  bridge.markDirty()
+  await bridge.hub.updateInteractionMessage(
+    interaction,
+    `Verbosity set to \`${level}\` for this channel.\n${VERBOSITY_TEXT[level]}\nApplies immediately, including active sessions.`,
+  )
 }
 
 const HANDLERS = {
@@ -220,11 +254,20 @@ const HANDLERS = {
 }
 
 export async function handleInteraction(bridge, interaction) {
+  // Same gate as a message: owner, Administrator, Manage Server or the Kimaki role.
+  if (!bridge.interactionMayDrive(interaction)) return
+  // Component interactions (Kimaki's select menus and buttons).
+  if (interaction.type === 3) {
+    const customId = String(interaction.data?.custom_id ?? '')
+    if (!customId.startsWith(VERBOSITY_PREFIX)) return
+    const target = await requireThread(bridge, interaction)
+    if (!target) return
+    await verbositySelected(bridge, interaction, target.st, target.channelId)
+    return
+  }
   const name = interaction.data?.name
   const run = HANDLERS[name]
   if (!run) return
-  // Same gate as a message: owner, Administrator, Manage Server or the Kimaki role.
-  if (!bridge.interactionMayDrive(interaction)) return
   const target = await requireThread(bridge, interaction)
   if (!target) return
   await run(bridge, interaction, target)

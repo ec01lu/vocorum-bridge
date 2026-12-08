@@ -41,7 +41,11 @@ function line(v) {
 }
 
 function assistantEntry(text, stopReason = 'stop') {
-  return line({ type: 'message', message: { role: 'assistant', model: 'test/model', stopReason, content: [{ type: 'text', text }] } })
+  return line({ type: 'message', timestamp: Date.now(), message: { role: 'assistant', model: 'test/model', stopReason, timestamp: Date.now(), content: [{ type: 'text', text }] } })
+}
+
+function userEntry(text) {
+  return line({ type: 'message', timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() } })
 }
 
 function makeCfg() {
@@ -132,15 +136,24 @@ test('a herdr restart is recovered without a bridge restart', async () => {
 
 test('a reply written while the hub is down is posted when it returns', async () => {
   const fm = await channel('firstmate')
+  const before = fake.prompts.length
+  await owner.send(fm.id, 'a question before the outage')
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt' })
+  const thread = await waitFor(async () => {
+    const r = await hub.bot(bot.secret).req('GET', `/guilds/${hub.config.guildId}/threads/active`)
+    return (r.threads ?? []).find((t) => t.name === 'a question before the outage') ?? null
+  }, { what: 'the thread' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
   await hub.stop()
   await sleep(200)
+  // Pi answers while the bridge cannot post; the offset makes it replay after.
   fs.appendFileSync(sessionFile, assistantEntry('An answer during the outage.'))
   await sleep(1200)
   await hub.restart()
   await owner.signIn()
-  await waitFor(async () => (await messages(fm.id)).some((m) => /An answer during the outage\./.test(m.content)), {
+  await waitFor(async () => (await messages(thread.id)).some((m) => /An answer during the outage\./.test(m.content)), {
     timeout: 20000,
-    what: 'the held answer',
+    what: 'the answer in its thread',
   })
 })
 

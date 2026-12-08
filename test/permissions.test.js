@@ -2,6 +2,9 @@
 // both follow Kimaki rather than the bridge's older "owner only" rule.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { Bridge, memberMayDrive } from '../src/bridge.js'
 
 const roles = new Map([
@@ -22,6 +25,27 @@ test('permission follows Kimaki\'s memberCanUseKimaki', () => {
   assert.equal(memberMayDrive({ ...base, roleIds: ['r-kimaki', 'r-no'] }), false, 'no-kimaki always denies')
   assert.equal(memberMayDrive({ ...base, isBot: true, roleIds: ['r-admin'] }), false, 'another bot needs the Kimaki role')
   assert.equal(memberMayDrive({ ...base, isBot: true, roleIds: ['r-kimaki'] }), true, 'a bot with the Kimaki role')
+})
+
+test('a refused knowledge update backs off instead of retrying every poll', async () => {
+  const calls = []
+  const bridge = new Bridge({ hub: {}, herdr: {}, homes: [] })
+  bridge.cfg = { pi: { agentDir: '/nonexistent' } }
+  bridge.hub = { userId: 'bot', editMessage: async () => { calls.push('edit'); throw new Error('403 Forbidden') }, sendMessage: async () => { calls.push('send'); throw new Error('403 Forbidden') } }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-kb-'))
+  fs.mkdirSync(path.join(home, 'data'))
+  fs.writeFileSync(path.join(home, 'data', 'captain.md'), '# Captain\n')
+  const st = { home: { name: 'lab', path: home }, knowledgeChannelId: 'k', knowledgeStamp: null, knowledgeMessageIds: {}, knowledgeAdopted: true, knowledgeRetryAt: 0, knowledgeAttempts: 0, log: () => {} }
+  bridge.homes.set('h', st)
+  await bridge.refreshKnowledge(st)
+  const afterFirst = calls.length
+  assert.ok(afterFirst > 0, 'the first attempt runs')
+  // Every poll inside the backoff window is skipped.
+  for (let i = 0; i < 20; i++) await bridge.refreshKnowledge(st)
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(calls.length, afterFirst, 'no retry storm during the backoff')
+  assert.ok(st.knowledgeRetryAt > Date.now(), 'a retry time is set')
+  fs.rmSync(home, { recursive: true, force: true })
 })
 
 test('typing is pulsed for a busy conversation and throttled like Kimaki\'s 7s', async () => {

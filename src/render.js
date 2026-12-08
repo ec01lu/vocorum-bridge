@@ -238,7 +238,10 @@ export function piToolCall(part) {
   const name = String(part?.name ?? 'tool')
   const args = part?.arguments && typeof part.arguments === 'object' ? part.arguments : {}
   if (name === 'bash') {
-    return { name: 'shell', input: { command: String(args.command ?? ''), ...(typeof args.description === 'string' ? { description: args.description } : {}) } }
+    // OpenCode's tool is `bash`, and so is Pi's: Kimaki shows `┣ bash _cmd_`.
+    // (`shell` is a different OpenCode tool; only a tool literally named shell
+    // gets the description-first body.)
+    return { name: 'bash', input: { command: String(args.command ?? ''), ...(typeof args.description === 'string' ? { description: args.description } : {}) } }
   }
   if (name === 'edit') {
     // Pi sends `edits: [{ oldText, newText }]`; older builds send the pair directly.
@@ -258,23 +261,100 @@ export function piToolCall(part) {
 
 // Kimaki posts one message per assistant text block, split at Discord's limit
 // (renderMarkdown/segmentPayloads). The hub renders markdown itself, so the
-// split is done on paragraph/line boundaries and code fences are never left
-// open between two messages.
+// split keeps markdown valid: prose is cut at paragraph/line/word boundaries
+// near the limit, and a code block that does not fit is closed and reopened
+// with the same fence, exactly like renderMarkdown does.
 export function splitText(text, limit = TEXT_LIMIT) {
   const value = String(text ?? '').trim()
   if (!value) return []
   if (value.length <= limit) return [value]
-  const out = []
-  let rest = value
+
+  const pieces = []
+  const lines = value.split('\n')
+
+  // Group lines into prose runs and fenced code blocks (``` or ~~~).
+  const blocks = []
+  let current = { kind: 'prose', lines: [] }
+  const push = () => {
+    if (current.lines.length) blocks.push(current)
+    current = { kind: 'prose', lines: [] }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(lines[i])
+    if (!fence) {
+      current.lines.push(lines[i])
+      continue
+    }
+    push()
+    const mark = fence[1]
+    const block = { kind: 'code', mark, lang: fence[2].trim(), lines: [lines[i]] }
+    i++
+    for (; i < lines.length; i++) {
+      block.lines.push(lines[i])
+      if (new RegExp(`^\\s*${mark[0]}{${mark.length},}\\s*$`).test(lines[i])) break
+    }
+    blocks.push(block)
+  }
+  push()
+
+  for (const block of blocks) {
+    if (block.kind === 'prose') {
+      splitProse(block.lines.join('\n'), limit, pieces)
+      continue
+    }
+    splitCode(block, limit, pieces)
+  }
+  // Adjacent blocks share a message while they fit, as Kimaki's segmentPayloads does.
+  const merged = []
+  for (const piece of pieces) {
+    if (!piece) continue
+    const last = merged.at(-1)
+    if (last !== undefined && last.length + 2 + piece.length <= limit) merged[merged.length - 1] = `${last}\n\n${piece}`
+    else merged.push(piece)
+  }
+  return merged
+}
+
+function splitProse(text, limit, out) {
+  let rest = text.trim()
   while (rest.length > limit) {
     let cut = rest.lastIndexOf('\n\n', limit)
-    if (cut < limit * 0.5) cut = rest.lastIndexOf('\n', limit)
-    if (cut < limit * 0.5) cut = rest.lastIndexOf(' ', limit)
-    if (cut <= 0) cut = limit
-    else cut += rest[cut] === '\n' && rest[cut + 1] === '\n' ? 2 : rest[cut] === '\n' ? 1 : 1
+    let step = 2
+    if (cut < limit * 0.6) {
+      cut = rest.lastIndexOf('\n', limit)
+      step = 1
+    }
+    if (cut < limit * 0.6) {
+      cut = rest.lastIndexOf(' ', limit)
+      step = 1
+    }
+    // No natural boundary near the limit: a hard cut reads better than a tiny
+    // leading piece.
+    if (cut < limit * 0.6) {
+      cut = limit
+      step = 0
+    }
     out.push(rest.slice(0, cut).trimEnd())
-    rest = rest.slice(cut).trimStart()
+    rest = rest.slice(cut + step).trimStart()
   }
   if (rest) out.push(rest)
-  return out
+}
+
+function splitCode(block, limit, out) {
+  const open = `${block.mark}${block.lang}`
+  const close = block.mark
+  // The opening fence and the closing fence take this much of each message.
+  const overhead = open.length + close.length + 2
+  let body = block.lines.slice(1).join('\n').trimEnd()
+  const closing = new RegExp(`^\\s*${block.mark[0]}{${block.mark.length},}\\s*$`)
+  if (body.split('\n').at(-1)?.match?.(closing)) body = body.split('\n').slice(0, -1).join('\n').trimEnd()
+  const room = Math.max(64, limit - overhead)
+  while (body.length > room) {
+    let cut = body.lastIndexOf('\n', room)
+    if (cut < room * 0.6) cut = room
+    const chunk = body.slice(0, cut).trimEnd()
+    out.push(`${open}\n${chunk}\n${close}`)
+    body = body.slice(cut).replace(/^\n/, '')
+  }
+  out.push(`${open}\n${body}\n${close}`)
 }

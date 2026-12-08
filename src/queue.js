@@ -38,6 +38,32 @@ export function formatCleared({ status, texts }) {
   return truncate([asSubtext(status), ...previews].join('\n'), TEXT_LIMIT)
 }
 
+// queue.ts formatEcho: every non-empty line is subtext, so a multi-line prompt
+// posted by a command reads apart from model output. Code fences are kept as
+// they are; headings become bold (subtext only renders inline markdown).
+const BLOCK_MARKDOWN_START = /^ {0,3}(#{1,6}(\s|$)|-#\s|>|[-*+]\s|\d{1,9}[.)]\s|```|~~~|-{3,}\s*$|\|)/
+const CODE_FENCE = /^ {0,3}(```|~~~)/
+const HEADING = /^ {0,3}#{1,6}\s+(.+?)\s*$/
+
+function subtext(text) {
+  let fenced = false
+  return text
+    .split('\n')
+    .flatMap((line) => {
+      if (CODE_FENCE.test(line)) fenced = !fenced
+      else if (!fenced && line.trim() === '') return []
+      else if (!fenced && !line.startsWith('-# ')) return [asSubtext(line.replace(HEADING, '**$1**'))]
+      return [line]
+    })
+    .join('\n')
+}
+
+export function formatEcho({ username, text }) {
+  const value = String(text ?? '')
+  const separator = BLOCK_MARKDOWN_START.test(value) ? '\n' : ' '
+  return subtext(`» **${username ?? 'queued'}:**${separator}${value}`)
+}
+
 // `btw: <text>`, `Resume: <title>` and plain thread names, as sessions.ts names them.
 export function threadNameFor(text, max = 80) {
   return String(text ?? '')

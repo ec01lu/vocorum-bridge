@@ -236,8 +236,10 @@ export class VocorumHub extends EventEmitter {
 
   // ---- write helpers (used only within the bridge's own category) ---------
 
+  // Kimaki's bot lines never parse mentions or ping; the flags carry whether
+  // the line notifies (footer, error) or is silent (text, tools, banner).
   async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0 } = {}) {
-    const body = { content }
+    const body = { content, allowed_mentions: { parse: [], replied_user: false } }
     if (replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false }
     if (components) body.components = components
     if (flags) body.flags = flags
@@ -272,13 +274,22 @@ export class VocorumHub extends EventEmitter {
     return this.rest('PUT', `/applications/${appId}/guilds/${guildId}/commands`, commands)
   }
 
-  // Acknowledge an interaction with a channel message (type 4).
-  async respondInteraction(interaction, content) {
+  // Acknowledge an interaction with a channel message (type 4). `reply` is a
+  // string or Kimaki's `{ content, flags, components }`; the hub validates the
+  // fields, so the object is spread into `data`, never passed as `content`.
+  async respondInteraction(interaction, reply) {
     if (!interaction?.id || !interaction?.token) return null
-    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, {
-      type: 4,
-      data: { content, allowed_mentions: { parse: [] } },
-    })
+    const value = typeof reply === 'string' ? { content: reply } : { ...(reply ?? {}) }
+    const data = { allowed_mentions: { parse: [], replied_user: false }, ...value }
+    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 4, data })
+  }
+
+  // A component interaction answers by updating the message that holds it (type 7).
+  async updateInteractionMessage(interaction, reply) {
+    if (!interaction?.id || !interaction?.token) return null
+    const value = typeof reply === 'string' ? { content: reply } : { ...(reply ?? {}) }
+    const data = { allowed_mentions: { parse: [], replied_user: false }, ...value }
+    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 7, data })
   }
 
   // Attachment bytes, straight from the hub (the URL is a plain download).

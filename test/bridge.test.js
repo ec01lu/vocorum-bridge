@@ -240,9 +240,11 @@ test('a turn is mirrored as Kimaki\'s lines: text per step, tool line, footer', 
   const startedAt = Date.now()
   fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
   fs.appendFileSync(sessionFile, assistantEntry({ text: 'Checking the build.', tool: {}, stopReason: 'toolUse', ts: startedAt }))
+  const banner = await waitFor(async () => (await messages(thread.id)).find((m) => /^-# \*using /.test(m.content)), { what: 'the banner' })
+  assert.equal(banner.content, '-# *using anthropic/claude-sonnet-5-5 ⋅ pi*')
   await waitFor(async () => (await messages(thread.id)).some((m) => m.content === 'Checking the build.'), { what: 'the step text' })
-  const tool = await waitFor(async () => (await messages(thread.id)).find((m) => m.content.trim().startsWith('-# ┣ shell')), { what: 'a tool line' })
-  assert.equal(tool.content.trim(), '-# ┣ shell _true_')
+  const tool = await waitFor(async () => (await messages(thread.id)).find((m) => m.content.trim().startsWith('-# ┣ bash')), { what: 'a tool line' })
+  assert.equal(tool.content.trim(), '-# ┣ bash _true_')
   // The hub sees a tool-only last message until the turn ends: Overview is busy.
   assert.equal(await stateOf(thread.id), 'busy')
 
@@ -372,12 +374,23 @@ test('/queue and /clear-queue work in a thread with Kimaki\'s acks', async () =>
 test('/verbosity text hides tools but keeps file edits', async () => {
   const beta = await channel('beta')
   const thread = await threadFor(beta.id, 'command queue test')
-  await owner.req('POST', '/client/commands', { channelId: thread.id, name: 'verbosity', options: [{ name: 'level', type: 3, value: 'text' }] })
+  const menuAck = await owner.req('POST', '/client/commands', { channelId: thread.id, name: 'verbosity', options: [] })
+  assert.equal(menuAck.acknowledged, true)
+  const menu = await waitFor(async () => (await messages(thread.id)).find((m) => /^\*\*Verbosity\*\*/.test(m.content)), { what: 'the verbosity menu' })
+  assert.equal(menu.content, '**Verbosity**\nCurrent: `tools`')
+  const rows = Array.isArray(menu.components) ? menu.components : JSON.parse(menu.components ?? '[]')
+  const select = rows.flatMap((row) => row.components ?? []).find((c) => c.type === 3)
+  assert.ok(select, 'a select menu is attached')
+  assert.equal(select.custom_id, `verbosity:${beta.id}`)
+  const picked = await owner.req('POST', '/client/interactions', { channelId: thread.id, messageId: menu.id, customId: select.custom_id, type: 'select', values: ['text'] })
+  assert.equal(picked.acknowledged, true)
   await waitFor(
-    async () =>
-      (await messages(thread.id)).some(
-        (m) => m.content === 'Verbosity set to `text` for this channel.\nText, file edits and errors. Hides the other tools.\nApplies immediately, including active sessions.',
-      ),
+    async () => {
+      const edited = (await messages(thread.id)).find((m) => m.id === menu.id)
+      return edited?.content === 'Verbosity set to `text` for this channel.\nText, file edits and errors. Hides the other tools.\nApplies immediately, including active sessions.'
+        ? edited
+        : null
+    },
     { what: 'the verbosity reply' },
   )
   fs.appendFileSync(sessionFile, userEntry(`[vocorum channel=${thread.id} #beta]\ntext only turn`))
@@ -388,7 +401,7 @@ test('/verbosity text hides tools but keeps file edits', async () => {
   const all = (await messages(thread.id)).map((m) => m.content)
   const quiet = all.indexOf('Quiet.')
   const after = all.slice(quiet)
-  assert.ok(!after.some((m) => m.includes('┣ shell')), 'no tool lines in text mode')
+  assert.ok(!after.some((m) => m.includes('┣ bash')), 'no tool lines in text mode')
   assert.ok(after.some((m) => m.includes('◼︎ edit *y.js*')), 'file edits stay visible')
 })
 
@@ -405,6 +418,149 @@ test('/btw opens its own thread and answers there', async () => {
   assert.match(intro, new RegExp(`Reusing context from <#${thread.id}>`))
   fs.appendFileSync(sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
   await sleep(300)
+})
+
+test('a burst across threads answers every thread, never the first one twice', async () => {
+  const alpha = await channel('alpha')
+  const names = ['burst one', 'burst two', 'burst three']
+  await waitFor(() => ![...bridge.homes.values()][0].currentChannelId, { what: 'an idle session before the burst' })
+  const before = fake.prompts.length
+  for (const name of names) await owner.send(alpha.id, name)
+  const threads = []
+  for (const name of names) threads.push(await waitFor(() => threadFor(alpha.id, name), { what: `thread ${name}` }))
+
+  // One live session: each thread is answered in turn, in its own thread.
+  for (let i = 0; i < names.length; i++) {
+    await waitFor(() => fake.prompts.length > before + i, { what: `prompt ${i + 1}` })
+    const prompt = fake.prompts[before + i]
+    const channelId = /\[vocorum channel=(\d+) /.exec(prompt.text)[1]
+    fs.appendFileSync(sessionFile, userEntry(prompt.text))
+    fs.appendFileSync(sessionFile, assistantEntry({ text: `Answer for ${channelId}.` }))
+    await waitFor(async () => (await messages(channelId)).some((m) => m.content === `Answer for ${channelId}.`), { what: `answer ${i + 1}` })
+  }
+  // Each thread holds its own answer and none of the others'.
+  for (const thread of threads) {
+    const all = (await messages(thread.id)).map((m) => m.content)
+    const own = `Answer for ${thread.id}.`
+    assert.ok(all.includes(own), `${thread.name} has its own answer`)
+    for (const other of threads) {
+      if (other.id === thread.id) continue
+      assert.ok(!all.includes(`Answer for ${other.id}.`), `${thread.name} has no foreign answer`)
+    }
+  }
+})
+
+test('a restart after a tool result resumes the asking thread', async () => {
+  const alpha = await channel('alpha')
+  const before = fake.prompts.length
+  await owner.send(alpha.id, 'restart after a tool result')
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt' })
+  const thread = await waitFor(() => threadFor(alpha.id, 'restart after a tool result'), { what: 'the thread' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Working.', tool: { id: 'r1' }, stopReason: 'toolUse' }))
+  await waitFor(async () => (await messages(thread.id)).some((m) => m.content === 'Working.'), { what: 'the working line' })
+  fs.appendFileSync(sessionFile, toolResult({ id: 'r1' }))
+
+  await bridge.stop()
+  await startBridge()
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'The answer after a tool result.' }))
+  await waitFor(async () => (await messages(thread.id)).some((m) => /after a tool result\./.test(m.content)), { what: 'the answer in its thread' })
+})
+
+test('a queued prompt survives a bridge restart', async () => {
+  const alpha = await channel('alpha')
+  const before = fake.prompts.length
+  await owner.send(alpha.id, 'queue across a restart')
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt' })
+  const thread = await waitFor(() => threadFor(alpha.id, 'queue across a restart'), { what: 'the thread' })
+  // Open a turn, then queue a prompt behind it.
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Busy again.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await messages(thread.id)).some((m) => m.content === 'Busy again.'), { what: 'the open turn' })
+  await owner.send(thread.id, 'keep me. queue')
+  await waitFor(async () => (await messages(thread.id)).some((m) => m.content.includes('Queued at position 1')), { what: 'the ack' })
+
+  await bridge.stop()
+  await startBridge()
+  // Finish the turn after the restart: the queued prompt still runs.
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Finished.' }))
+  await waitFor(() => /keep me$/.test(fake.prompts.at(-1)?.text ?? ''), { what: 'the queued prompt after a restart', timeout: 12000 })
+  await waitFor(async () => (await messages(thread.id)).some((m) => m.content === '-# Queued message sent'), { what: 'the start reply' })
+})
+
+test('/session-id acknowledges and answers ephemerally', async () => {
+  const alpha = await channel('alpha')
+  const thread = await threadFor(alpha.id, 'what is the state of alpha?')
+  const ack = await owner.req('POST', '/client/commands', { channelId: thread.id, name: 'session-id', options: [] })
+  assert.equal(ack.acknowledged, true)
+  assert.equal(ack.type, 4)
+})
+
+test('bot lines are silent with no mention parsing, the footer notifies', async () => {
+  const alpha = await channel('alpha')
+  const before = fake.prompts.length
+  await owner.send(alpha.id, 'flags test')
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt' })
+  const thread = await waitFor(() => threadFor(alpha.id, 'flags test'), { what: 'the thread' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Hello <@123> and @everyone' }))
+  await waitFor(async () => (await messages(thread.id)).some((m) => m.content.includes('Hello <@123>')), { what: 'the answer' })
+  const all = await messages(thread.id)
+  const answer = all.find((m) => m.content.includes('Hello <@123>'))
+  assert.equal(answer.flags, 4 | 4096)
+  assert.deepEqual(answer.mentions, [])
+  const footer = await waitFor(async () => (await messages(thread.id)).find((m) => /^-# \*.*%/.test(m.content)), { what: 'the footer' })
+  assert.equal(footer.flags, 4)
+})
+
+test('a blocked pane posts Kimaki\'s question line and reads as waiting', async () => {
+  const alpha = await channel('alpha')
+  const thread = await threadFor(alpha.id, 'what is the state of alpha?')
+  // Make this thread the last conversation, so the question belongs here.
+  const before = fake.prompts.length
+  await owner.send(thread.id, 'a word before the block')
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt before the block' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
+  await sleep(400)
+  fake.panes[0].agent_status = 'blocked'
+  try {
+    const question = await waitFor(async () => (await messages(thread.id)).find((m) => m.content.includes('**Question:**')), { what: 'the question line' })
+    assert.match(question.content, /^-# \*\*Question:\*\* firstmate is waiting for an answer in its pane <@!?\d+>$/)
+    await waitFor(async () => (await stateOf(thread.id)) === 'waiting', { what: 'the waiting state', timeout: 12000 })
+  } finally {
+    fake.panes[0].agent_status = 'idle'
+  }
+})
+
+test('/queue on an idle thread runs at once, with no queue acks', async () => {
+  const beta = await channel('beta')
+  const thread = await threadFor(beta.id, 'command queue test')
+  const before = fake.prompts.length
+  await owner.req('POST', '/client/commands', { channelId: thread.id, name: 'queue', options: [{ name: 'message', type: 3, value: 'idle queued prompt' }] })
+  await waitFor(() => fake.prompts.length > before, { what: 'the prompt' })
+  assert.match(fake.prompts.at(-1).text, /idle queued prompt$/)
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: 'Ran at once.' }))
+  await waitFor(async () => (await messages(thread.id)).some((m) => m.content === 'Ran at once.'), { what: 'the answer' })
+  const all = (await messages(thread.id)).map((m) => m.content)
+  assert.ok(all.includes('-# » **owner:** idle queued prompt'), 'the echo is subtext')
+  assert.ok(!all.some((m) => m === '-# Queued' || m === '-# Queued message sent'), 'no queue acks on an idle thread')
+})
+
+test('an attachment-only message names its thread Kimaki session', async () => {
+  const beta = await channel('beta')
+  const up = await fetch(`${hub.api}/client/uploads`, {
+    method: 'POST',
+    headers: { origin: owner.origin, cookie: owner.cookie, 'x-filename': 'pic.png', 'content-type': 'image/png' },
+    body: 'png bytes',
+  })
+  assert.equal(up.status, 200)
+  const uploaded = await up.json()
+  await owner.req('POST', `/client/channels/${beta.id}/messages`, { content: '', attachmentIds: [uploaded.id] })
+  const thread = await waitFor(async () => (await threadsOf(beta.id)).find((t) => t.name === 'Kimaki session'), { what: 'the Kimaki session thread' })
+  await waitFor(() => fake.prompts.some((p) => p.text.includes('Files: ') && p.text.includes('pic.png')), { what: 'the attachment prompt' })
+  assert.ok(thread)
 })
 
 test('an oversized owner message is capped before it reaches firstmate', async () => {
@@ -489,6 +645,14 @@ test('the knowledge view is adopted from any bot author, not posted twice', asyn
 
 test('a worker appears once as a read-only thread, with Kimaki\'s start and finish lines', async () => {
   const alpha = await channel('alpha')
+  // The worker's start/finish lines belong in the conversation it works for.
+  const before = fake.prompts.length
+  await owner.send(alpha.id, 'worker host conversation')
+  await waitFor(() => fake.prompts.length > before, { what: 'the host prompt' })
+  const host = await waitFor(() => threadFor(alpha.id, 'worker host conversation'), { what: 'the host thread' })
+  fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+  fs.appendFileSync(sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
+  await sleep(400)
   const summary = {
     schema: 'fm-secondmate-home-summary.v1',
     active_children: [{ id: 'w1', name: 'bug-hunt', kind: 'qa', repo: 'alpha' }],
@@ -496,13 +660,13 @@ test('a worker appears once as a read-only thread, with Kimaki\'s start and fini
   }
   fs.writeFileSync(path.join(home, 'state', 'home-summary.json'), JSON.stringify(summary))
   const started = await waitFor(
-    async () => (await messages(alpha.id)).find((m) => m.content.trim().startsWith('-# ┣ bug-hunt **qa**')),
-    { what: 'the worker start line', timeout: 10_000 },
+    async () => (await messages(host.id)).find((m) => m.content.trim().startsWith('-# ┣ bug-hunt **qa**')),
+    { what: 'the worker start line in the conversation', timeout: 10_000 },
   )
   assert.equal(started.content, '-# ┣ bug-hunt **qa**')
   const thread = await waitFor(async () => (await threadsOf(alpha.id)).find((t) => t.name === 'bug-hunt'), { what: 'the worker thread' })
   await waitFor(async () => (await messages(thread.id)).some((m) => m.content.startsWith('-# ⚙ working')), { what: 'the worker status line' })
-  const before = (await messages(thread.id)).length
+  const countBefore = (await messages(thread.id)).length
   await owner.send(thread.id, 'can you relay this?')
   await waitFor(async () => (await messages(thread.id)).some((m) => m.content.includes('worker threads are read-only')), { what: 'the refusal' })
 
@@ -510,10 +674,10 @@ test('a worker appears once as a read-only thread, with Kimaki\'s start and fini
   summary.active_children = []
   summary.endpoints = [{ id: 'w1', endpoint: { target: 'default:w1:p9', exists: false } }]
   fs.writeFileSync(path.join(home, 'state', 'home-summary.json'), JSON.stringify({ ...summary, schema: summary.schema }))
-  await waitFor(async () => (await messages(alpha.id)).some((m) => m.content === '-# bug-hunt finished: qa'), { what: 'the finished line', timeout: 10_000 })
+  await waitFor(async () => (await messages(host.id)).some((m) => m.content === '-# bug-hunt finished: qa'), { what: 'the finished line in the conversation', timeout: 10_000 })
   await owner.send(thread.id, 'one more word')
   await waitFor(async () => (await messages(thread.id)).filter((m) => m.content.includes('read-only')).length >= 2, { what: 'the second refusal' })
-  assert.ok(before >= 1)
+  assert.ok(countBefore >= 1)
 })
 
 test('a thread name cannot inject a second prefix line', async () => {

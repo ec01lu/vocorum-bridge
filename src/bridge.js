@@ -27,6 +27,7 @@ import { homeChannelPlan } from './projects.js'
 import { knowledgeView } from './knowledge.js'
 import {
   asSubtext,
+  contextPercent,
   formatBanner,
   formatCompacted,
   formatError,
@@ -39,7 +40,7 @@ import {
   piToolCall,
   splitText,
 } from './render.js'
-import { QUEUED_ACK, QUEUED_SENT, REMOVED_FROM_QUEUE, formatCleared, queueAck, stripQueueSuffix, threadNameFor } from './queue.js'
+import { QUEUED_ACK, QUEUED_SENT, REMOVED_FROM_QUEUE, formatCleared, formatEcho, queueAck, stripQueueSuffix, threadNameFor } from './queue.js'
 import { COMMANDS, handleInteraction } from './commands.js'
 import { contextLimitOf } from './models.js'
 
@@ -51,6 +52,9 @@ const OUTBOX_MAX = 200
 const OUTBOX_ATTEMPTS = 100
 const LOG_EVERY_MS = 5 * 60_000
 const TYPING_REFRESH_MS = 6_500
+// Kimaki's message flags: bot lines are silent, a footer or an error notifies.
+const SILENT_FLAGS = 4 | 4096
+const NOTIFY_FLAGS = 4
 const PREFIX_RE = /\[vocorum channel=(\d+) /
 const INTERRUPT_SETTLE_MS = 400
 
@@ -158,9 +162,23 @@ export class Bridge {
     if (this.stopping && !this.dirty) return
     const homes = {}
     for (const st of this.homes.values()) {
-      homes[st.home.name] = { cursors: Object.fromEntries(st.cursors) }
+      homes[st.home.name] = {
+        cursors: Object.fromEntries(st.cursors),
+        // The queue, the session read position and what each thread already
+        // showed must survive a restart: Kimaki keeps its queue in OpenCode and
+        // replays nothing, the bridge has only this file.
+        queues: Object.fromEntries([...st.queues].filter(([, q]) => q.length).map(([id, q]) => [id, q])),
+        verbosity: Object.fromEntries(st.verbosity),
+        bannered: [...st.bannered],
+        session: st.sessionPath ? { path: st.sessionPath, offset: st.reader?.offset ?? 0, ino: st.reader?.ino ?? null } : null,
+        // The conversation a run belongs to, so a resumed reader routes the
+        // answer of a turn that was already open to the thread that asked.
+        currentChannelId: st.currentChannelId ?? null,
+        lastChannelId: st.lastChannelId ?? null,
+        question: st.question ?? null,
+      }
     }
-    const value = { version: 2, homes, outbox: this.outbox.slice(-OUTBOX_MAX) }
+    const value = { version: 3, homes, outbox: this.outbox.slice(-OUTBOX_MAX) }
     try {
       fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const tmp = `${this.stateFile}.tmp`
@@ -346,7 +364,7 @@ export class Bridge {
   async reconcileHome(home) {
     let st = this.homes.get(home.name)
     if (!st) {
-      const persisted = this.persisted?.homes?.[home.name]?.cursors ?? {}
+      const saved = this.persisted?.homes?.[home.name] ?? {}
       st = {
         home,
         channels: new Map(),
@@ -356,22 +374,32 @@ export class Bridge {
         firstmatePane: null,
         sessionPath: null,
         reader: null,
-        turnQueue: [],
-        currentChannelId: null,
+        savedSession: saved.session ?? null,
+        currentChannelId: saved.currentChannelId ?? null,
+        lastChannelId: saved.lastChannelId ?? null,
         turn: null,
-        bannerPending: false,
+        pending: [],
+        bannered: new Set(Array.isArray(saved.bannered) ? saved.bannered : []),
         pendingTools: new Map(),
-        queues: new Map(),
+        // The queue survives a restart: an acked item is a promise.
+        queues: new Map(Object.entries(saved.queues ?? {}).filter(([, q]) => Array.isArray(q) && q.length)),
         typingAt: new Map(),
-        verbosity: new Map(),
+        verbosity: new Map(Object.entries(saved.verbosity ?? {})),
         lastUsage: null,
+        lastActivityAt: null,
+        lastActivity: null,
+        waiting: null,
+        question: saved.question ?? null,
         sessionId: null,
         knowledgeStamp: null,
         knowledgeMessageIds: {},
         knowledgeAdopted: false,
+        knowledgeRetryAt: 0,
+        knowledgeAttempts: 0,
         workers: new Map(),
+        lastConversationByChannel: new Map(),
         workerThreads: new Set(),
-        cursors: new Map(Object.entries(persisted)),
+        cursors: new Map(Object.entries(saved.cursors ?? {})),
         skipped: [],
       }
       this.homes.set(home.name, st)
@@ -559,18 +587,20 @@ export class Bridge {
     st.firstmatePane = fm
     const sessionPath = fm ? sessionPathOf(fm) : null
     if (sessionPath && sessionPath !== st.sessionPath) {
-      const adopted = Boolean(st.sessionPath)
       st.sessionPath = sessionPath
-      st.reader = new SessionReader(sessionPath, { startAtEnd: true })
-      st.turnQueue = []
-      st.currentChannelId = null
+      // A restarted bridge resumes where it stopped reading: an answer Pi wrote
+      // while it was down is posted, in the thread that asked. A session file
+      // the bridge has not read before starts at its end, so old history is not
+      // replayed as new words; its open turn is adopted from the tail.
+      const saved = st.savedSession
+      const resume = saved && saved.path === sessionPath && Number.isFinite(saved.offset) && saved.offset > 0
+      st.reader = new SessionReader(sessionPath, resume ? { startAtEnd: false, startAt: saved.offset } : { startAtEnd: true })
       st.turn = null
-      // A new session is a new conversation: Kimaki's banner marks its first step.
-      // Adopting the home's running session on start is not a new session.
-      st.bannerPending = adopted
       st.sessionId = sessionIdOf(sessionPath)
+      // The tail decides whether a turn is still open, on a fresh attach and on
+      // a resume: a saved "turn open" is cleared when its last answer is final.
       this.seedPendingTurn(st, sessionPath)
-      this.log(`${st.home.name}: firstmate pane ${fm.pane_id} session ${sessionPath}`)
+      this.log(`${st.home.name}: firstmate pane ${fm.pane_id} session ${sessionPath}${resume ? ` (resumed at byte ${saved.offset})` : ''}`)
     } else if (!sessionPath && st.sessionPath) {
       st.sessionPath = null
       st.reader = null
@@ -580,18 +610,59 @@ export class Bridge {
     if (st.reader) await this.mirror(st)
     if (st.knowledgeChannelId) await this.refreshKnowledge(st)
     await this.refreshWorkers(st, panes)
-    if (!this.isBusy(st)) await this.flushQueues(st)
+    await this.refreshWaiting(st)
+    if (!this.isBusy(st) && !this.isWaiting(st)) await this.pumpPending(st)
+    if (!this.isBusy(st) && !this.isWaiting(st)) await this.flushQueues(st)
     await this.pulseTypingIfBusy(st)
+  }
+
+  // Kimaki's `waiting` is a question the owner must answer (a permission or a
+  // form card). firstmate has no such card: it blocks in its pane or reports
+  // `blocked`/`needs-decision` in a status line. Either way the hub should show
+  // `waiting`, not `busy`, and the thread should carry Kimaki's question line.
+  async refreshWaiting(st) {
+    const blocked = st.firstmatePane?.agent_status === 'blocked'
+    const statusKey = readHomeStatus(st.home.path)
+    const key = blocked ? `pane:${st.firstmatePane?.pane_id ?? 'blocked'}` : statusKey
+    if (!key) {
+      if (st.waiting) {
+        st.waiting = null
+        this.markDirty()
+      }
+      return
+    }
+    if (st.waiting?.key === key) return
+    if (st.question?.key === key) {
+      st.waiting = { key, channelId: st.question.channelId }
+      return
+    }
+    const channelId = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+    const who = this.ownerId ? ` <@${this.ownerId}>` : ''
+    const text = `-# **Question:** ${key.startsWith('pane:') ? 'firstmate is waiting for an answer in its pane' : key.replace(/^status:/, '')}${who}`
+    const sent = await this.post(st, channelId, text, { notify: true })
+    st.waiting = { key, channelId }
+    st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }
+    this.markDirty()
   }
 
   // A bridge restarted mid-turn has no user entry to read (the reader starts at
   // the end), so the session's own tail says whose turn is still open.
   seedPendingTurn(st, sessionPath) {
-    const { last, lastUser } = lastTurnInfo(sessionPath)
-    if (!last || !lastUser) return
-    const inFlight = last.role === 'user' || (last.role === 'assistant' && (last.stopReason === 'toolUse' || last.stopReason == null))
-    if (!inFlight) return
-    st.turnQueue.unshift(this.channelFromPrompt(st, lastUser.text))
+    const { lastUser, lastAfterUser } = lastTurnInfo(sessionPath)
+    // Open while the prompt has no final assistant answer. A trailing tool
+    // result still belongs to its turn (session.js lastAfterUser).
+    const final =
+      !lastUser ||
+      (lastAfterUser?.role === 'assistant' &&
+        (lastAfterUser.stopReason === 'stop' || lastAfterUser.stopReason === 'error' || lastAfterUser.stopReason === 'aborted'))
+    if (final) {
+      // Whatever a previous process saved mid-turn is finished now.
+      st.currentChannelId = null
+      return
+    }
+    const channel = this.channelFromPrompt(st, lastUser.text)
+    st.currentChannelId = channel
+    st.lastChannelId = channel
   }
 
   channelFromPrompt(st, text) {
@@ -605,32 +676,51 @@ export class Bridge {
   }
 
   ensureTurn(st) {
-    if (st.currentChannelId) return
-    st.currentChannelId = st.turnQueue.shift() ?? st.firstmateChannelId
+    if (st.turn) return
+    if (!st.currentChannelId) st.currentChannelId = st.lastChannelId ?? st.firstmateChannelId
     st.turn = { channelId: st.currentChannelId, startedAt: null, usage: 0, model: null, texted: false, lastKind: null }
   }
 
+  // An open turn, or a pane still working before the first entry appears.
   isBusy(st) {
     if (st.turn || st.currentChannelId) return true
     const status = st.firstmatePane?.agent_status
-    return status === 'working' || status === 'blocked'
+    return status === 'working'
+  }
+
+  // Kimaki stops typing while the agent waits for the user (thread-reducer.ts
+  // isTyping): a blocked pane or a reported hold is not busy-typing.
+  isWaiting(st) {
+    return Boolean(st.waiting) || st.firstmatePane?.agent_status === 'blocked'
   }
 
   async mirror(st) {
     const entries = st.reader.read()
+    if (entries.length) this.markDirty()
     for (const e of entries) {
       if (e.type === 'model_change') {
-        const target = st.currentChannelId ?? st.firstmateChannelId
+        const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
         if (target) await this.post(st, target, formatModelSwitched({ name: e.modelId ?? 'another model' }))
         continue
       }
       if (e.type === 'compaction') {
-        const target = st.currentChannelId ?? st.firstmateChannelId
-        if (target) await this.post(st, target, formatCompacted({ tokens: null, percent: null }))
+        const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+        if (target) {
+          const tokens = usageTokens(e.usage) || Number(e.tokensBefore) || 0
+          const limit = contextLimitOf(st.lastUsage?.model ?? null, this.cfg)
+          await this.post(st, target, formatCompacted({ tokens: tokens || null, percent: tokens ? contextPercent({ tokens, limit }) : null }))
+        }
         continue
       }
       if (e.type === 'message' && e.role === 'user') {
-        st.turnQueue.push(this.channelFromPrompt(st, e.text))
+        // Every prompt is its own turn (Kimaki's execution). A prompt recorded
+        // while the previous turn was still open means that turn was
+        // interrupted: it closes silently, with no footer, and the next
+        // assistant entries belong to this prompt's conversation.
+        st.currentChannelId = this.channelFromPrompt(st, e.text)
+        st.lastChannelId = st.currentChannelId
+        st.turn = null
+        st.lastPromptAt = Number(e.timestamp) || Date.now()
         continue
       }
       if (e.type !== 'message' || e.role !== 'assistant') {
@@ -639,9 +729,9 @@ export class Bridge {
         continue
       }
       this.ensureTurn(st)
-      const target = st.currentChannelId ?? st.firstmateChannelId
+      const target = st.turn.channelId
       if (!target) continue
-      if (!st.turn.startedAt) st.turn.startedAt = Number(e.timestamp) || Date.now()
+      if (!st.turn.startedAt) st.turn.startedAt = st.lastPromptAt ?? Number(e.timestamp) ?? Date.now()
       if (e.model) st.turn.model = { providerID: e.provider ?? null, id: e.model, variant: null }
       if (e.thinkingLevel) st.turn.thinking = e.thinkingLevel
       const tokens = usageTokens(e.usage)
@@ -649,8 +739,12 @@ export class Bridge {
       if (tokens > 0 && st.turn.model) {
         st.lastUsage = { tokens, model: st.turn.model, at: Number(e.timestamp) || Date.now(), sessionId: st.sessionId }
       }
-      if (st.bannerPending && st.turn.model) {
-        st.bannerPending = false
+      st.lastActivityAt = Number(e.timestamp) || Date.now()
+      st.lastActivity = e.toolCalls[0] ? piToolCall(e.toolCalls[0]).name : e.text?.trim() ? 'the answer' : 'a step'
+      // Kimaki's banner opens the first step of a new conversation.
+      if (st.turn.model && !st.bannered.has(target)) {
+        st.bannered.add(target)
+        this.markDirty()
         await this.post(st, target, formatBanner({ model: st.turn.model, agent: 'pi' }))
       }
       if (e.text && e.text.trim()) {
@@ -666,9 +760,9 @@ export class Bridge {
   }
 
   async step(st, tc) {
-    const target = st.currentChannelId ?? st.firstmateChannelId
+    this.ensureTurn(st)
+    const target = st.turn?.channelId
     if (!target) return
-    if (!st.turn) st.turn = { channelId: target, startedAt: null, usage: 0, model: null, texted: false, lastKind: null }
     const call = piToolCall(tc)
     st.pendingTools.set(tc.id || `${tc.name}:${Date.now()}`, { call })
     // Verbosity hides reads and searches, but a failed one still gets its line.
@@ -682,7 +776,7 @@ export class Bridge {
 
   async toolResult(st, e) {
     if (!e.isError) return
-    const target = st.currentChannelId ?? st.firstmateChannelId
+    const target = st.turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
     if (!target) return
     const known = st.pendingTools.get(e.toolCallId)
     const name = known?.call?.name ?? e.toolName ?? 'tool'
@@ -693,24 +787,28 @@ export class Bridge {
   }
 
   async finish(st, e) {
-    const target = st.currentChannelId ?? st.firstmateChannelId
     const turn = st.turn
+    const target = turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
     st.currentChannelId = null
     st.turn = null
     st.pendingTools.clear()
+    this.markDirty()
     if (!target) return
     const stop = e.stopReason
     if (stop === 'aborted') {
+      await this.pumpPending(st)
       await this.deliverNextQueued(st, target)
       return
     }
     if (stop === 'error') {
-      await this.post(st, target, formatError(e.errorMessage || 'the run ended with an error'))
+      await this.post(st, target, formatError(e.errorMessage || 'the run ended with an error'), { notify: true })
+      await this.pumpPending(st)
       await this.deliverNextQueued(st, target)
       return
     }
     // A turn that ran no model and posted nothing has nothing to summarise.
     if (!turn?.model || turn.lastKind === null) {
+      await this.pumpPending(st)
       await this.deliverNextQueued(st, target)
       return
     }
@@ -731,7 +829,8 @@ export class Bridge {
       agent: null,
       defaultAgent: null,
     })
-    await this.post(st, target, footer)
+    await this.post(st, target, footer, { notify: true })
+    await this.pumpPending(st)
     await this.deliverNextQueued(st, target)
   }
 
@@ -775,17 +874,17 @@ export class Bridge {
   }
 
   async pulseTypingIfBusy(st) {
-    if (!this.isBusy(st)) return
-    const target = st.currentChannelId ?? st.firstmateChannelId
+    if (!this.isBusy(st) || this.isWaiting(st)) return
+    const target = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
     if (target) await this.pulseTyping(st, target, false)
   }
 
   // ---- posting and the outbox --------------------------------------------
 
-  async post(st, channelId, content, { replyTo = null } = {}) {
+  async post(st, channelId, content, { replyTo = null, notify = false } = {}) {
     const target = await this.broker(st, channelId)
     try {
-      const sent = await this.hub.sendMessage(target, content, { replyTo })
+      const sent = await this.hub.sendMessage(target, content, { replyTo, flags: notify ? NOTIFY_FLAGS : SILENT_FLAGS })
       return sent?.id ?? true
     } catch (e) {
       this.queueOutbox(target, content, e)
@@ -926,7 +1025,7 @@ export class Bridge {
       }
     }
 
-    const conversationId = inThread ? m.channel_id : await this.startThread(st, info, m, parsed.text || (files[0]?.name ?? 'Session'))
+    const conversationId = inThread ? m.channel_id : await this.startThread(st, info, m, parsed.text || 'Kimaki session')
     if (!conversationId) return
     const conversationInfo = st.channels.get(conversationId) ?? info
 
@@ -1007,11 +1106,24 @@ export class Bridge {
     return { ok: true }
   }
 
-  // One prompt into the live session. A busy firstmate is interrupted first:
-  // Kimaki's plain message is a steer, not a queue entry.
+  // One prompt into the live session.
+  //
+  // Kimaki's model is one session per thread: a message in the running thread
+  // steers it (interrupt, then prompt), while a message in another thread runs
+  // its own session side by side. A firstmate home has one live session, so a
+  // prompt for another conversation waits its turn instead of interrupting and
+  // stealing the current answer; the accepted ⚠ row. Nothing is ever dropped.
   async deliver(st, info, conversationId, text, files = [], messageId = null) {
     const capped = capText(text)
     if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
+
+    const running = st.currentChannelId && this.isBusy(st) ? st.currentChannelId : null
+    if (running && running !== conversationId) {
+      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId })
+      this.markDirty()
+      this.log(`${st.home.name}: holding a prompt for ${conversationId} until ${running} finishes`)
+      return true
+    }
 
     const ready = await this.checkComposer(st)
     if (!ready.ok) {
@@ -1019,8 +1131,8 @@ export class Bridge {
       return false
     }
 
-    // Kimaki interrupts the running execution and then prompts (prompt.ts steer).
-    if (this.isBusy(st)) {
+    // The same conversation while it runs: a steer, exactly like Kimaki.
+    if (running && running === conversationId) {
       try {
         await this.herdr.agentSendKeys(st.firstmatePane.pane_id, ['esc'])
         await new Promise((r) => setTimeout(r, INTERRUPT_SETTLE_MS))
@@ -1047,6 +1159,9 @@ export class Bridge {
       return false
     }
     this.log(`${st.home.name}: delivered a message to ${conversationId}`)
+    const parent = info.parentId ?? (info.thread ? null : conversationId)
+    if (parent && parent !== conversationId) st.lastConversationByChannel.set(parent, conversationId)
+    st.lastChannelId = conversationId
     await this.pulseTyping(st, conversationId, true)
     return true
   }
@@ -1079,20 +1194,33 @@ export class Bridge {
     const ack = queueAck({ position: q.length })
     const posted = await this.post(st, channelId, ack, { replyTo: ackReplyTo })
     item.ackId = typeof posted === 'string' ? posted : null
+    this.markDirty()
     return item
   }
 
   async deliverNextQueued(st, channelId) {
     const q = this.queueOf(st, channelId)
     if (q.length === 0) return
-    if (this.isBusy(st)) return
+    if (this.isBusy(st) || this.isWaiting(st)) return
     const item = q.shift()
     if (!item) return
+    this.markDirty()
     if (item.ackId) await this.editPost(st, channelId, item.ackId, QUEUED_ACK)
     // A prompt without a Discord message keeps its echo; otherwise the reply marks the start.
     await this.post(st, channelId, QUEUED_SENT, { replyTo: item.messageId })
     const info = await this.resolveChannel(st, channelId)
     if (info) await this.deliver(st, info, channelId, item.text, item.files, item.messageId)
+  }
+
+  // Held cross-thread prompts, typed one at a time as the session goes idle.
+  async pumpPending(st) {
+    if (!st.pending.length) return
+    if (this.isBusy(st) || this.isWaiting(st)) return
+    const next = st.pending.shift()
+    this.markDirty()
+    const info = await this.resolveChannel(st, next.channelId)
+    if (!info) return
+    await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId)
   }
 
   async flushQueues(st) {
@@ -1122,6 +1250,7 @@ export class Bridge {
       const hit = this.queuedItemFor(st, m.id)
       if (!hit) continue
       hit.queue.splice(hit.queue.indexOf(hit.item), 1)
+      this.markDirty()
       if (hit.item.ackId) await this.editPost(st, hit.channelId, hit.item.ackId, REMOVED_FROM_QUEUE)
       return
     }
@@ -1157,6 +1286,7 @@ export class Bridge {
     for (const item of targets) {
       if (item.ackId) await this.editPost(st, channelId, item.ackId, REMOVED_FROM_QUEUE)
     }
+    this.markDirty()
     return { cleared: targets.map((item) => item.text) }
   }
 
@@ -1177,7 +1307,8 @@ export class Bridge {
   // ---- interactions --------------------------------------------------------
 
   async onInteraction(interaction) {
-    if (!interaction || interaction.type !== 2) return
+    // Type 2 is an application command, type 3 a button or select menu.
+    if (!interaction || (interaction.type !== 2 && interaction.type !== 3)) return
     await handleInteraction(this, interaction)
   }
 
@@ -1239,10 +1370,14 @@ export class Bridge {
   // ---- knowledge view ------------------------------------------------------
 
   async refreshKnowledge(st) {
+    // A refused view (a message this bot may not edit, a deleted channel) must
+    // not be retried on every poll: back off, then post instead of editing.
+    if (Date.now() < st.knowledgeRetryAt) return
     const view = knowledgeView(st.home)
     if (st.knowledgeStamp === view.stamp && Object.keys(st.knowledgeMessageIds).length === view.items.length) return
     st.knowledgeStamp = view.stamp
     if (!st.knowledgeAdopted) await this.adoptKnowledge(st, view)
+    let failed = false
     for (const item of view.items) {
       const content = `${item.title}\n\`\`\`\n${item.body}\n\`\`\``
       const prevId = st.knowledgeMessageIds[item.id]
@@ -1250,17 +1385,23 @@ export class Bridge {
         if (prevId) {
           await this.hub.editMessage(st.knowledgeChannelId, prevId, content)
         } else {
-          const sent = await this.hub.sendMessage(st.knowledgeChannelId, content)
+          const sent = await this.hub.sendMessage(st.knowledgeChannelId, content, { flags: SILENT_FLAGS })
           st.knowledgeMessageIds[item.id] = sent.id
         }
       } catch (e) {
-        this.log(`knowledge update error (${item.id}): ${e.message}`)
-        if (prevId) {
-          delete st.knowledgeMessageIds[item.id]
-          st.knowledgeAdopted = false
-          st.knowledgeStamp = null
-        }
+        failed = true
+        this.logOnce(`knowledge-${item.id}`, `knowledge update error (${item.id}): ${e.message}`)
+        // The message is gone or is not this bot's to edit: post a fresh one
+        // instead of retrying the refused request forever.
+        if (prevId) delete st.knowledgeMessageIds[item.id]
       }
+    }
+    if (failed) {
+      st.knowledgeAttempts = Math.min((st.knowledgeAttempts ?? 0) + 1, 8)
+      st.knowledgeRetryAt = Date.now() + Math.min(5_000 * 2 ** (st.knowledgeAttempts - 1), 300_000)
+    } else {
+      st.knowledgeAttempts = 0
+      st.knowledgeRetryAt = 0
     }
   }
 
@@ -1279,7 +1420,14 @@ export class Bridge {
     st.knowledgeAdopted = true
     const ordered = [...(messages || [])].reverse()
     for (const item of view.items) {
-      const hit = ordered.find((m) => m.author?.bot === true && typeof m.content === 'string' && m.content.startsWith(`${item.title}\n`))
+      // Only a message this bot may edit: another bot's message answers 403.
+      const hit = ordered.find(
+        (m) =>
+          m.author?.bot === true &&
+          (!this.hub.userId || m.author?.id === this.hub.userId) &&
+          typeof m.content === 'string' &&
+          m.content.startsWith(`${item.title}\n`),
+      )
       if (hit) st.knowledgeMessageIds[item.id] = hit.id
     }
   }
@@ -1306,9 +1454,11 @@ export class Bridge {
         // A restart must not repost the same line: adopt what is already running.
         prev = { lastLine: await this.lastThreadLine(threadId), started: firstScan }
         if (!firstScan) {
-          // Kimaki shows a subagent starting in the conversation it works for.
+          // Kimaki shows a subagent starting in the conversation it works for;
+          // the last conversation thread of the project is that place here.
           prev.started = true
-          await this.post(st, channelId, formatToolLine({ name: 'subagent', input: { agent: w.title ?? w.id, description: w.kind ?? 'worker' } }))
+          const where = st.lastConversationByChannel.get(channelId) ?? channelId
+          await this.post(st, where, formatToolLine({ name: 'subagent', input: { agent: w.title ?? w.id, description: w.kind ?? 'worker' } }))
         }
       }
       const stateLine = workerLine(w)
@@ -1331,7 +1481,8 @@ export class Bridge {
         }
         // Kimaki's background subagent closes with one line in the conversation.
         if (prev.channelId) {
-          await this.post(st, prev.channelId, formatSubagentFinished({ agent: prev.title ?? id, description: prev.kind ?? 'worker' }))
+          const where = st.lastConversationByChannel.get(prev.channelId) ?? prev.channelId
+          await this.post(st, where, formatSubagentFinished({ agent: prev.title ?? id, description: prev.kind ?? 'worker' }))
         }
       }
     }
@@ -1398,6 +1549,43 @@ function newerId(a, b) {
   const sb = String(b ?? '')
   if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) return BigInt(sa) > BigInt(sb)
   return sa > sb
+}
+
+// The newest firstmate status line of a home that needs the captain. A task
+// status is a file of `state` lines; only a fresh `blocked`/`needs-decision`
+// hold is a question, and it reads as one in the thread.
+export function readHomeStatus(homePath, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+  const dir = path.join(homePath, 'state')
+  let files = []
+  try {
+    files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.status'))
+      .map((f) => ({ f, at: fs.statSync(path.join(dir, f)).mtimeMs }))
+  } catch {
+    return null
+  }
+  files.sort((a, b) => b.at - a.at)
+  for (const { f, at } of files.slice(0, 5)) {
+    if (now - at > maxAgeMs) continue
+    let text = ''
+    try {
+      text = fs.readFileSync(path.join(dir, f), 'utf8')
+    } catch {
+      continue
+    }
+    const line = text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .at(-1)
+    if (!line) continue
+    const hold = /^(blocked|needs-decision)\b\s*(?:\[[^\]]*\])?\s*:?\s*(.*)$/i.exec(line)
+    if (!hold) return null
+    const body = hold[2].trim()
+    return `status: the home needs a decision${body ? `: ${body.slice(0, 200)}` : ''}`
+  }
+  return null
 }
 
 // ---- home summary (schema fm-secondmate-home-summary.v1) -------------------

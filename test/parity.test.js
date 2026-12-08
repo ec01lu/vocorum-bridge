@@ -23,9 +23,12 @@ const REF = process.env.KIMAKI_REF || ''
 const available = REF && fs.existsSync(path.join(REF, 'format-parts.js'))
 
 const TOOL_CASES = [
+  // OpenCode's shell tool is a real tool named `shell`; its bash tool is `bash`.
   { name: 'shell', input: { command: 'pnpm test', description: 'run tests' } },
   { name: 'shell', input: { command: 'ls -la' } },
   { name: 'shell', input: { command: 'serve', background: true } },
+  { name: 'bash', input: { command: 'printf "ok"' } },
+  { name: 'bash', input: { command: 'pnpm test', description: 'run tests' } },
   { name: 'edit', input: { path: '/a/b/c.ts', oldString: 'a\nb\nc', newString: 'a\nB\nc\nd' } },
   { name: 'write', input: { path: '/a/b.md', content: 'x\ny' } },
   { name: 'patch', input: { patchText: '*** Begin Patch\n*** Update File: a.ts\n+x\n-y\n*** End Patch' } },

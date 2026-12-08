@@ -86,12 +86,14 @@ test('tool lines are Kimaki\'s, including blank-line and label rules', () => {
 })
 
 test('Pi tools are mapped to Kimaki\'s shape before they are formatted', () => {
-  assert.deepEqual(piToolCall({ name: 'bash', arguments: { command: 'pnpm test' } }), { name: 'shell', input: { command: 'pnpm test' } })
-  assert.deepEqual(piToolCall({ name: 'bash', arguments: { command: 'x', description: 'do x' } }), { name: 'shell', input: { command: 'x', description: 'do x' } })
+  assert.deepEqual(piToolCall({ name: 'bash', arguments: { command: 'pnpm test' } }), { name: 'bash', input: { command: 'pnpm test' } })
+  assert.deepEqual(piToolCall({ name: 'bash', arguments: { command: 'x', description: 'do x' } }), { name: 'bash', input: { command: 'x', description: 'do x' } })
   // Pi sends `edits: [{ oldText, newText }]`.
   assert.deepEqual(piToolCall({ name: 'edit', arguments: { path: '/f', edits: [{ oldText: 'a', newText: 'b' }] } }), { name: 'edit', input: { path: '/f', oldString: 'a', newString: 'b' } })
   assert.deepEqual(piToolCall({ name: 'write', arguments: { path: '/f', content: 'x' } }), { name: 'write', input: { path: '/f', content: 'x' } })
   assert.deepEqual(piToolCall({ name: 'read', arguments: { path: '/f' } }), { name: 'read', input: { path: '/f' } })
+  // OpenCode's tool is bash too, so the line shows `bash`, not `shell`.
+  assert.equal(formatToolLine(piToolCall({ name: 'bash', arguments: { command: 'printf ok' } })), '-# ┣ bash _printf ok_')
 })
 
 test('verbosity hides reads and searches exactly as Kimaki does', () => {
@@ -105,6 +107,17 @@ test('verbosity hides reads and searches exactly as Kimaki does', () => {
 })
 
 test('model text is split at Discord\'s 2000 characters, never mid-code-fence', () => {
+  // A long fenced block is closed and reopened, never left open between messages.
+  const code = '```js\n' + `${'x'.repeat(80)}\n`.repeat(40) + '```'
+  const longBlock = `Intro paragraph. ${'a'.repeat(1500)}\n\n${code}\n\nEnd paragraph.`
+  const pieces = splitText(longBlock)
+  assert.ok(pieces.length >= 2)
+  for (const piece of pieces) {
+    const fences = (piece.match(/^```/gm) ?? []).length
+    assert.equal(fences % 2, 0, `a fence is closed in every piece: ${piece.slice(0, 40)}`)
+    assert.ok(piece.length <= TEXT_LIMIT)
+  }
+  assert.ok(pieces[0].length > 300, 'no tiny leading piece')
   assert.deepEqual(splitText('  short  '), ['short'])
   assert.deepEqual(splitText(''), [])
   const para = 'a'.repeat(1500)

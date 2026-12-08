@@ -156,20 +156,23 @@ export function parseLine(line) {
 // entry appended since the previous read. It also notices the file being
 // replaced (a new session) and resets to the new file's end.
 export class SessionReader {
-  constructor(path, { startAtEnd = true } = {}) {
+  // `startAt` resumes a reader exactly where a previous process stopped (the
+  // bridge persists it), so entries written while the bridge was down are read.
+  constructor(path, { startAtEnd = true, startAt = null } = {}) {
     this.path = path
     this.offset = 0
     this.partial = Buffer.alloc(0)
     this.ready = false
     this.cwd = null
-    this._init(startAtEnd)
+    this._init(startAtEnd, startAt)
   }
 
-  _init(startAtEnd) {
+  _init(startAtEnd, startAt = null) {
     try {
       const st = fs.statSync(this.path)
       this.ino = st.ino
-      this.offset = startAtEnd ? st.size : 0
+      const resume = Number.isFinite(startAt) && startAt >= 0 && startAt <= st.size ? startAt : null
+      this.offset = resume ?? (startAtEnd ? st.size : 0)
       this.partial = Buffer.alloc(0)
       this.ready = true
     } catch {
@@ -318,7 +321,20 @@ export function lastTurnInfo(path, { maxBytes = 512 * 1024 } = {}) {
         break
       }
     }
-    return { last, lastUser }
+    // The last entry of the turn that the last user prompt opened: a trailing
+    // tool result still belongs to an open turn.
+    let lastAfterUser = null
+    if (lastUser) {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const t = lines[i].trim()
+        if (!t) continue
+        const e = parseLine(t)
+        if (e?.type !== 'message') continue
+        if (e.role === 'user') break
+        if (!lastAfterUser) lastAfterUser = e
+      }
+    }
+    return { last, lastUser, lastAfterUser }
   } catch {
     return { last: null, lastUser: null }
   } finally {
