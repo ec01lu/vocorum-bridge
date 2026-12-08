@@ -77,6 +77,15 @@ export function parseLine(line) {
   if (type === 'session') {
     return { type: 'session', cwd: v.cwd ?? null }
   }
+  if (type === 'model_change') {
+    return { type, provider: v.provider ?? null, modelId: v.modelId ?? null, timestamp: v.timestamp ?? null }
+  }
+  if (type === 'thinking_level_change') {
+    return { type, thinkingLevel: v.thinkingLevel ?? null, timestamp: v.timestamp ?? null }
+  }
+  if (type === 'compaction') {
+    return { type, summary: v.summary ?? '', timestamp: v.timestamp ?? null }
+  }
   if (type !== 'message') return { type: type || 'other' }
   const m = v.message
   if (!m || !m.role) return { type: 'message', role: 'other' }
@@ -110,10 +119,22 @@ export function parseLine(line) {
       model: m.model ?? null,
       provider: m.provider ?? null,
       stopReason: m.stopReason ?? null,
+      errorMessage: m.errorMessage ?? null,
+      usage: m.usage ?? null,
+      thinkingLevel: m.thinkingLevel ?? null,
+      timestamp: m.timestamp ?? v.timestamp ?? null,
+      durationMs: m.durationMs ?? null,
     }
   }
   if (m.role === 'user') {
-    return { type: 'message', role: 'user', id: v.id, parentId: v.parentId ?? null, text: textOf(m.content) }
+    return {
+      type: 'message',
+      role: 'user',
+      id: v.id,
+      parentId: v.parentId ?? null,
+      text: textOf(m.content),
+      timestamp: m.timestamp ?? v.timestamp ?? null,
+    }
   }
   if (m.role === 'toolResult' || m.role === 'tool_result') {
     return {
@@ -121,9 +142,11 @@ export function parseLine(line) {
       role: 'toolResult',
       id: v.id,
       parentId: v.parentId ?? null,
+      toolCallId: m.toolCallId ?? null,
       toolName: m.toolName ?? null,
       isError: !!m.isError,
       text: textOf(m.content),
+      timestamp: m.timestamp ?? v.timestamp ?? null,
     }
   }
   return { type: 'message', role: m.role }
@@ -215,6 +238,30 @@ export class SessionReader {
     }
     return out
   }
+}
+
+// The Pi session id from the file's header line, for /session-id. Cheap and
+// cached: the header is the first line and never changes.
+const HEADER_IDS = new Map()
+export function sessionIdOf(path) {
+  if (HEADER_IDS.has(path)) return HEADER_IDS.get(path)
+  let id = null
+  try {
+    const fd = fs.openSync(path, 'r')
+    try {
+      const buf = Buffer.alloc(4096)
+      const n = fs.readSync(fd, buf, 0, buf.length, 0)
+      const first = buf.subarray(0, n).toString('utf8').split('\n')[0]
+      const v = JSON.parse(first)
+      if (v && v.type === 'session' && typeof v.id === 'string') id = v.id
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    id = null
+  }
+  HEADER_IDS.set(path, id)
+  return id
 }
 
 // A single reader that skips whatever is already in the file and only returns

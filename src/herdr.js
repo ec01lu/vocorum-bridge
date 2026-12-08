@@ -158,6 +158,11 @@ export class HerdrClient {
     await this.request('agent.prompt', { target, text })
   }
 
+  // Key presses, for an interrupt (Kimaki's abort/steer is `esc` in Pi's TUI).
+  async agentSendKeys(target, keys) {
+    await this.request('agent.send-keys', { target, keys })
+  }
+
   close() {
     if (this.sock) this.sock.destroy()
     this.sock = null

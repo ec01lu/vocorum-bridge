@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/cli.js start",
     "test": "node --test --test-concurrency=1 test/*.test.js",
-    "test:unit": "node --test test/config.test.js test/projects.test.js test/draft.test.js test/session.test.js test/knowledge.test.js test/herdr.test.js"
+    "test:unit": "node --test test/config.test.js test/projects.test.js test/draft.test.js test/session.test.js test/knowledge.test.js test/herdr.test.js test/render.test.js test/permissions.test.js test/parity.test.js"
   },
   "engines": {
     "node": ">=22.16"

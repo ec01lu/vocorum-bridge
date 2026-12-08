@@ -35,6 +35,12 @@ export function defaultConfig() {
     herdr: {
       socket: null,
       pollMs: 1000,
+      reconcileMs: 30000,
+    },
+    // Where the footer's context percentage comes from. null uses
+    // PI_CODING_AGENT_DIR, then ~/.pi/agent.
+    pi: {
+      agentDir: null,
     },
     homes: [],
   }
@@ -95,9 +101,11 @@ export function loadConfig(file) {
   const cfg = { ...defaultConfig(), ...raw }
   cfg.hub = { ...defaultConfig().hub, ...(raw.hub || {}) }
   cfg.herdr = { ...defaultConfig().herdr, ...(raw.herdr || {}) }
+  cfg.pi = { ...defaultConfig().pi, ...(raw.pi || {}) }
   cfg.hub.tokenFile = expandHome(cfg.hub.tokenFile)
   if (cfg.hub.stateDir) cfg.hub.stateDir = expandHome(cfg.hub.stateDir)
   if (cfg.herdr.socket) cfg.herdr.socket = expandHome(cfg.herdr.socket)
+  if (cfg.pi.agentDir) cfg.pi.agentDir = expandHome(cfg.pi.agentDir)
   if (!Array.isArray(cfg.homes)) throw new Error('homes must be a list')
   if (cfg.homes.length === 0) cfg.warnings = ['no homes configured: the bridge will not create or mirror anything']
   cfg.homes = cfg.homes.map(resolveHome)

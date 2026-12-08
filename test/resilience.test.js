@@ -170,11 +170,17 @@ test('a wedged herdr prompt says so in the channel instead of swallowing the mes
   fake.holdPrompts(true)
   const count = (await messages(alpha.id)).length
   await owner.send(alpha.id, 'this prompt will hang')
+  // The message opens its thread; the refusal lands there, in Kimaki's error line.
+  const thread = await waitFor(async () => {
+    const r = await hub.bot(bot.secret).req('GET', `/guilds/${hub.config.guildId}/threads/active`)
+    return (r.threads ?? []).find((t) => t.name === 'this prompt will hang') ?? null
+  }, { what: 'the thread' })
   const all = await waitFor(async () => {
-    const msgs = await messages(alpha.id)
+    const msgs = await messages(thread.id)
     return msgs.some((m) => /herdr did not take the message/.test(m.content)) ? msgs : null
   }, { what: 'the timeout note' })
-  assert.ok(all.length > count)
+  assert.ok(all.some((m) => m.content.startsWith('-# ✗ herdr did not take the message')))
+  assert.ok(!(await messages(alpha.id)).some((m) => m.author.bot), 'the channel keeps only the launcher message')
   fake.releasePrompts()
   fake.holdPrompts(false)
 })

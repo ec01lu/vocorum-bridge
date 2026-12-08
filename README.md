@@ -34,12 +34,29 @@ bin/start.sh                                     # or bin/launch.sh for the app 
 |---|---|
 | Category = a firstmate home | `firstmate`; more homes are more categories (see [Add another home](#add-another-home)) |
 | Channels = projects | One `#channel` per line of the home's `data/projects.md`, plus `#firstmate` for the home itself and `#knowledge` for the read-only view |
-| Owner message in a channel | Delivered to the home's live firstmate Pi session through Herdr `agent.prompt`, prefixed with the vocorum channel, project and folder |
-| Half-typed draft in firstmate's pane | The message is refused and the channel says so; nothing is typed over unsent text |
-| Firstmate's replies | Read from its Pi session file and posted back to the channel the message came from, with `-# ┣ tool` lines and the done footer so Overview shows busy/done |
-| Workers | One read-only thread per worker under its project channel, showing status lines; a message there is not sent to the worker |
+| Owner message in a channel | Opens a **thread named after the message** (as Kimaki does), then delivers the prompt to the home's live firstmate Pi session through Herdr `agent.prompt`, prefixed with the channel, thread, project and folder. A message in an existing thread steers: a busy run is interrupted with `esc` first |
+| Half-typed draft in firstmate's pane | The message is refused with Kimaki's `-# ✗ …` line; nothing is typed over unsent text |
+| Replies | Read from the Pi session file and posted as Kimaki's lines: one message per model step, `-# ┣ shell _…_` / `◼︎ edit *f* (+1-2)` tool lines, `⨯` failures, `-# ✗` errors, the banner and the `-# *12s ⋅ 31% ⋅ model*` footer so Overview shows busy/done. Typing pulses every 7 s while a run is open |
+| Queue | A message ending in `. queue` (or `. q`) waits while a run is open: `-# Queued at position N…`, edited to `-# Queued` and answered with `-# Queued message sent` when it starts. On an idle thread it runs at once, like Kimaki |
+| Commands | `/abort`, `/queue`, `/clear-queue`, `/btw`, `/context-usage`, `/session-id`, `/verbosity`, guild-registered. `/abort` is what makes the app's "Stop the run" button appear |
+| Attachments | Downloaded into the bridge state dir and handed to firstmate as local file paths (`Files: /…`), like Kimaki's `<dataDir>/attachments/<messageId>/` |
+| Workers | One read-only thread per worker under its project channel with `⚙` status lines, plus Kimaki-shaped `┣ name **kind**` start and `name finished: kind` lines in the conversation; a message in a worker thread is not sent to the worker |
 | Preferences, skills, memories | Shown read-only in `#knowledge` (captain.md, learnings.md, the home's and the user's skill names and descriptions), refreshed when the files change; never copied into a second store |
-| Who may drive it | Only the hub owner. Bot messages, other users and the `#knowledge` channel are never delivered |
+| Who may drive it | The same rule as Kimaki: guild owner, Administrator, Manage Server or a role named `kimaki`; a role named `no-kimaki` always denies, and other bots need the `kimaki` role. Bot messages and `#knowledge` are never delivered |
+
+The bot does not implement the hub's Kimaki-only extras (live reasoning, queue reports, machine mirror): the reference Kimaki 1.10.0 does not either, so adding them would be drift.
+
+### Where it cannot match, and says so
+
+| Native Kimaki behaviour | Here |
+|---|---|
+| Elapsed run clock in Overview | The hub reads it from Kimaki's own recorder journal and database; the bridge cannot write those, so the state shows without the counter |
+| One session per thread, `/resume`, `/fork`, `/fork-subagent`, `/new-session` | firstmate has one live session per home; threads route turns to it, serialised |
+| Voice message transcription | an audio file arrives as a file path |
+| `!command` runs in the session shell | no user-shell channel over Herdr; the text goes to firstmate |
+| OpenCode-only commands (`/model`, `/agent`, `/undo`, `/redo`, `/diff`, `/cwd`, worktrees, `/compact`, `/login`, `/mcp`, `/routines`, dynamic agent/command/skill commands) | not registered; there is no OpenCode catalog behind a Pi session |
+| Question and permission cards with buttons | Pi asks nothing over Herdr; firstmate's own blocked status is shown as a question line instead |
+| Live text inside a model step, and agent file uploads | no Pi event stream and no Pi tool for them; the step's text lands when the step ends |
 
 The bridge never starts a Pi session in a firstmate home or a project folder; the home's firstmate keeps its single-session lock.
 
@@ -94,6 +111,8 @@ The file is `0600` and holds `KIMAKI_*` names because that is what vocorum write
 | `hub.stateDir` | Only for a hub whose state is not `~/.vocorum` (tests); used by `restructure` for `vocorum backup` |
 | `herdr.socket` | Herdr socket; empty finds it from `HERDR_SOCKET_PATH`, then `herdr status --json` |
 | `herdr.pollMs` | How often panes and session files are checked (default 1000) |
+| `herdr.reconcileMs` | How often the channel layout is re-checked (default 30000; tests use 1000) |
+| `pi.agentDir` | Where the Pi model store is read for the footer's context percentage; empty uses `PI_CODING_AGENT_DIR`, then `~/.pi/agent` |
 | `homes[].name` | The category name, and the label in the footer |
 | `homes[].path` | The firstmate home; the firstmate pane is the agent pane whose working directory is this path |
 | `homes[].projectsFile` | Relative to the home; the source of the project channels |
@@ -197,7 +216,7 @@ WSL here uses mirrored networking, so Windows shares `127.0.0.1` with Linux: Win
 | Loopback only | The hub listens on `127.0.0.1:47100`; the bridge and the app window use loopback. No port forwarding, no tunnel, no change to vocorum's `localAccess` or `updates` settings |
 | Bot key | One per machine, `0600`, read at runtime, never printed or logged; Kimaki's key is never reused |
 | Scrubbed start | `env -i` with `HOME`, `USER`, `LANG`, `PATH` only, so a shell API key never reaches the bridge |
-| Who may drive firstmate | Only the hub owner. Bots, other users, `#knowledge` and worker threads are refused; the draft check refuses over half-typed text |
+| Who may drive firstmate | The guild owner, an Administrator, Manage Server or a role named `kimaki` (as Kimaki); `no-kimaki` denies; `#knowledge` and worker threads are refused; the draft check refuses over half-typed text |
 | No second store | Preferences, skills and memories stay in the home; the bridge only mirrors them read-only |
 | No Pi in a home | The bridge talks to the existing firstmate pane; it never starts a session in a home or project folder |
 
@@ -217,17 +236,21 @@ Add a second block to `homes` with the home's `name`, `path`, `projectsFile` and
 npm test                     # unit tests and the throwaway-hub end-to-end test
 npm run test:unit            # pure modules only, no hub
 test/lab/run-lab.sh          # real Herdr, isolated lab session, stand-in model
+test/lab/fake-pi.mjs         # a real bridge on a scratch hub, answered by a stand-in Pi
+KIMAKI_REF=/path/to/kimaki/dist npm test   # the parity oracle, when a copy exists
 ```
 
-`npm test` starts a throwaway hub (temp `VOCORUM_DIR`, random port) and a stand-in Herdr socket: it covers the layout, project and home prefixes, the draft refusal, owner-only delivery, the read-only knowledge view and worker threads, the session mirror (tool lines, footer) and the restructure (including game-dev history surviving the move). `test/lab/run-lab.sh` provisions a named non-default Herdr lab session through firstmate's `fm-herdr-lab.sh`, starts Pi there with a stand-in OpenAI-compatible model on loopback and a throwaway agent dir, then proves `agent.read`, the draft check, `agent.prompt` and the session-file reader against real Herdr. It touches no fleet session, no real home and no paid model.
+`npm test` starts a throwaway hub (temp `VOCORUM_DIR`, random port) and a stand-in Herdr socket: it covers the layout, a thread per message and its Kimaki name, the prompts, the draft refusal, attachments, the permission gate, the typed lines (text per step, tool lines, edits, failures, errors, footer, no footer after an interrupt), Overview busy/done, the queue acks and delivery, `/abort`, the read-only knowledge view, worker threads and lines, the restructure (including game-dev history surviving the move), and `KIMAKI_REF` parity against a real Kimaki copy (`test/parity.test.js`, skipped without it). `test/lab/run-lab.sh` provisions a named non-default Herdr lab session through firstmate's `fm-herdr-lab.sh`, starts Pi there with a stand-in OpenAI-compatible model on loopback and a throwaway agent dir, then proves `agent.read`, the draft check, `agent.prompt` and the session-file reader against real Herdr. It touches no fleet session, no real home and no paid model.
 
 ## Troubleshooting
 
 | What you see | What to do |
 |---|---|
-| `firstmate is not running in herdr; this message was not sent.` | The home's firstmate pane is not running, or its working directory is not the home path; check `herdr pane list` and the home in `config.json` |
-| `firstmate's input line already holds unsent text` | Finish or clear the draft in the pane, then send again |
-| `could not read firstmate's input line` | Herdr's `agent.read` failed; check the socket in the log |
+| `-# ✗ firstmate is not running in herdr right now; this message was not sent` | The home's firstmate pane is not running, or its working directory is not the home path; check `herdr pane list` and the home in `config.json` |
+| `-# ✗ firstmate's input line already holds unsent text` | Finish or clear the draft in the pane, then send again |
+| `-# ✗ could not read firstmate's input line` | Herdr's `agent.read` failed; check the socket in the log |
+| No thread opens for a channel message | The message is a system/reply type, from an author without permission, or empty without files |
+| `/abort` says firstmate is not running | The pane is gone; check Herdr as above |
 | `the bot is not in any server` | The bot key was minted without a guild; `vocorum bots guilds vocorum-bridge Home` |
 | `gateway closed` repeatedly | The hub is down or restarting; the bridge reconnects with backoff and re-reconciles the layout |
 | No `#knowledge` updates | The files' stamps did not change, or the channel was deleted; restart the bridge to adopt it again |
