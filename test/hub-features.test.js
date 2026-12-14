@@ -95,6 +95,19 @@ function herdrStub() {
   }
 }
 
+function gatedHerdr() {
+  const herdr = herdrStub()
+  let release
+  const gate = new Promise((r) => {
+    release = r
+  })
+  herdr.agentPrompt = async (pane, text) => {
+    herdr.prompts.push({ pane, text })
+    await gate
+  }
+  return { herdr, release: () => release() }
+}
+
 test('hello is a machine route at the root, not a Discord one, and answers the features the hub knows', async () => {
   requests.length = 0
   const hub = new VocorumHub({ token: '1:secret', baseUrl })
@@ -533,4 +546,66 @@ test('a newer revision also withdraws the queued copy of the same message', asyn
   await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'second', obligation: { id: 'ob-1', revision: 2 } })
   assert.equal(st.queues.get('222').length, 0)
   assert.deepEqual(edits.map((e) => e.id), ['ack-1'])
+})
+
+test('a second copy of a message answers nothing while the first take runs', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  const { herdr, release } = gatedHerdr()
+  bridge.ownerId = '999'
+  bridge.herdr = herdr
+  bridge.hub = { typing: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState())
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello', obligation: { id: 'ob-1', revision: 1 } }
+  const first = bridge.onMessage(m)
+  await new Promise((r) => setImmediate(r))
+  await bridge.onMessage({ ...m })
+  assert.equal(acks.length, 0, 'no answer while the take is in flight')
+  release()
+  await first
+  assert.equal(herdr.prompts.length, 1)
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'accepted')
+})
+
+test('a message taken before the bridge is ready is retried, not answered undelivered', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState())
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello', obligation: { id: 'ob-1', revision: 1 } }
+  await bridge.onMessage(m)
+  assert.equal(acks.length, 0)
+  assert.equal(bridge.deliveryReceipts.size, 0)
+  assert.equal(bridge.seen.has('111'), false)
+
+  bridge.ownerId = '999'
+  await bridge.onMessage(m)
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'accepted')
+})
+
+test('a message for a channel that cannot be resolved yet is retried, not answered', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    getChannel: async () => { throw new Error('temporary failure') },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ channels: new Map() })
+  bridge.homes.set('h', st)
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello', obligation: { id: 'ob-1', revision: 1 } }
+  await bridge.onMessage(m)
+  assert.equal(acks.length, 0)
+  assert.equal(bridge.deliveryReceipts.size, 0)
+  assert.equal(bridge.seen.has('111'), false)
+
+  st.channels.set('222', { name: 'project', kind: 'project', thread: 'a thread', parentId: '111' })
+  await bridge.onMessage(m)
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'accepted')
 })

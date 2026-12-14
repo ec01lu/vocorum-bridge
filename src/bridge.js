@@ -144,6 +144,7 @@ export class Bridge {
     this.catchUpNeeded = false
     this.firstConnect = true
     this.seen = new Map()
+    this.inFlight = new Set()
     this.logTimes = new Map()
     this.outbox = []
     this.deliveryReceipts = new Map()
@@ -1179,8 +1180,8 @@ export class Bridge {
 
   async onMessage(m) {
     const obligation = this.obligationOf(m)
+    const key = obligation ? String(obligation.id) : null
     if (obligation) {
-      const key = String(obligation.id)
       const revision = Number(obligation.revision)
       const prev = this.deliveryReceipts.get(key)
       // Already answered (or being answered): take nothing again, only make
@@ -1191,14 +1192,29 @@ export class Bridge {
       }
       const held = this.heldObligation(key)
       if (held && Number(held.revision) >= revision) return
-      // A newer revision is a fenced replacement: the message may be taken
-      // again, and every older waiting copy of it goes first.
-      if (prev || held) {
-        await this.dropWaitingCopies(m.id)
-        this.seen.delete(m.id)
-      }
+      // A take for this obligation is still running: answer nothing, the
+      // running take settles it.
+      if (this.inFlight.has(key)) return
     }
-    const result = await this.takeMessage(m)
+    let result
+    if (obligation) {
+      this.inFlight.add(key)
+      try {
+        if (this.deliveryReceipts.has(key) || this.heldObligation(key)) {
+          // A newer revision is a fenced replacement: the message may be taken
+          // again, and every older waiting copy of it goes first.
+          await this.dropWaitingCopies(m.id)
+          this.seen.delete(m.id)
+        }
+        result = await this.takeMessage(m)
+      } finally {
+        this.inFlight.delete(key)
+      }
+    } else {
+      result = await this.takeMessage(m)
+    }
+    // Not a final state: forget the mark so a re-give or catchUp retries.
+    if (result.outcome === 'retry') this.seen.delete(m.id)
     if (obligation) await this.settleObligation(m, obligation, result)
   }
 
@@ -1207,7 +1223,7 @@ export class Bridge {
   // same outcome.
   async takeMessage(m) {
     if (!m || !m.channel_id) return { outcome: 'ignored' }
-    if (!this.ownerId) return { outcome: 'ignored', reason: 'the bridge is not connected to a server yet' }
+    if (!this.ownerId) return { outcome: 'retry', reason: 'the bridge is not connected to a server yet' }
     if (this.markSeen(m.id)) {
       const prev = this.receiptForMessage(m.id)
       return prev
@@ -1228,7 +1244,7 @@ export class Bridge {
         break
       }
     }
-    if (!st || !info) return { outcome: 'ignored', reason: 'no home owns that channel' }
+    if (!st || !info) return { outcome: 'retry', reason: 'no home owns that channel' }
     this.bumpCursor(st, m.channel_id, m.id)
 
     // Read-only surfaces: never delivered, and only the worker threads answer
@@ -1305,9 +1321,9 @@ export class Bridge {
   async settleObligation(m, obligation, result) {
     const revision = Number(obligation.revision)
     if (!Number.isSafeInteger(revision) || revision < 0) return
-    // Merely held for its turn: nothing is answered yet. The pending item
-    // keeps the obligation and pumpPending settles it once it is typed.
-    if (result.outcome === 'held') return
+    // Merely held for its turn, or not in a final state yet: nothing is
+    // answered. pumpPending settles a held prompt once it is typed.
+    if (result.outcome === 'held' || result.outcome === 'retry') return
     const key = String(obligation.id)
     const prev = this.deliveryReceipts.get(key)
     if (prev && prev.revision > revision) return
