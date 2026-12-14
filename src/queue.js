@@ -107,9 +107,10 @@ function plain(text) {
 // author and text come from it); otherwise the bridge says who and what.
 function reportEntry(item, { name = 'queued' } = {}) {
   const out = { id: item.id, queuedAt: Number(item.at) || Date.now() }
-  if (item.messageId) out.messageId = String(item.messageId)
+  // An item a command made points at the bot's own echo: say who and what instead.
+  if (item.messageId && !item.command) out.messageId = String(item.messageId)
   else {
-    out.from = item.parts ? { kind: 'button', name: 'merged' } : { kind: 'person', name }
+    out.from = item.parts ? { kind: 'button', name: 'merged' } : { kind: 'person', name: item.command ?? name }
     out.text = plain(item.text).slice(0, REPORT_TEXT_MAX) || '(no text)'
   }
   return out
@@ -146,5 +147,5 @@ export function mergedOf(first, next, id) {
 }
 
 export function partOf(item) {
-  return { id: item.id, messageId: item.messageId ?? null, text: item.text, files: item.files ?? [], ackId: item.ackId ?? null, at: item.at ?? Date.now() }
+  return { id: item.id, messageId: item.messageId ?? null, text: item.text, files: item.files ?? [], ackId: item.ackId ?? null, at: item.at ?? Date.now(), ...(item.command && { command: item.command }) }
 }

@@ -205,6 +205,54 @@ test('a message sent as fork starts a thread of its own and never interrupts', a
   await waitFor(async () => (await env.messages(forked.id)).some((m) => m.content === 'Fork answered.'), { what: 'the fork answer' })
 })
 
+test('a message sent as fork while a run is going gets its receipt when its prompt is typed', async (t) => {
+  if (needs(t)) return
+  fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for a held fork`))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Fork run.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await env.messages(thread().id)).some((m) => m.content === 'Fork run.'), { what: 'the run' })
+  const before = env.fake.prompts.length
+  const sent = await send(thread().id, 'a side question held for the run', 'fork')
+  const forked = await waitFor(() => env.threadFor(run.channel.id, 'a side question held for the run'), { what: 'the fork thread' })
+  await sleep(300)
+  assert.equal(env.fake.prompts.length, before, 'the fork waits for the run')
+  assert.equal((await messageOf(sent.id)).inbox?.state, 'committed')
+  env.finishTurn('Fork run done.')
+  await waitFor(() => env.fake.prompts.length > before, { what: 'the fork prompt' })
+  assert.match(env.fake.prompts.at(-1).text, new RegExp(`^\\[vocorum channel=${forked.id} #alpha`))
+  const m = await waitFor(async () => {
+    const x = await messageOf(sent.id)
+    return x?.inbox?.state === 'accepted' ? x : null
+  }, { what: 'the accepted receipt' })
+  assert.equal(m.fork_thread, forked.id)
+  fs.appendFileSync(env.sessionFile, userEntry(env.fake.prompts.at(-1).text))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Held fork answered.' }))
+  await waitFor(async () => (await env.messages(forked.id)).some((x) => x.content === 'Held fork answered.'), { what: 'the fork answer' })
+})
+
+test('a message queued by /queue is listed as what the person asked, not as the bot\'s own echo', async (t) => {
+  if (needs(t)) return
+  fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for the command`))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Command run.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await env.messages(thread().id)).some((m) => m.content === 'Command run.'), { what: 'the run' })
+  await env.owner.req('POST', '/client/commands', { channelId: thread().id, name: 'queue', options: [{ name: 'message', type: 3, value: 'queued from a command' }] })
+  const list = await waitFor(async () => {
+    const l = await queueOf(thread().id)
+    return l.total === 1 ? l : null
+  }, { what: 'the command item' })
+  const echo = (await env.messages(thread().id)).find((m) => m.content === '-# » **owner:** queued from a command')
+  assert.ok(echo, 'the command is echoed in the thread')
+  const item = list.items[0]
+  assert.notEqual(item.messageId, echo.id, 'the item is not the echo message')
+  assert.equal(item.messageId ?? null, null)
+  assert.equal(item.from?.kind, 'person')
+  assert.equal(item.from?.name, 'owner')
+  assert.equal(item.text, 'queued from a command')
+  assert.equal((await act(thread().id, 'remove', item.id)).result, 'done')
+  await waitFor(async () => (await queueOf(thread().id)).total === 0, { what: 'an empty list' })
+  env.finishTurn('Command run done.')
+  await sleep(300)
+})
+
 test('the Kimaki-style `. queue` suffix still queues, and the hub lists it too', async (t) => {
   if (needs(t)) return
   fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for the suffix`))
@@ -382,4 +430,101 @@ test('the hub is told the queue waits while the firstmate pane is away, and when
   st.firstmatePane = { pane_id: 'p1', agent_status: 'working' }
   await b.flushQueueReports()
   assert.equal(calls.report.at(-1).body.sleep, null)
+})
+
+test('an outcome recorded while a report is in flight goes in the next report, and empties the hub\'s list', async () => {
+  const { b, st, calls } = standIn()
+  b.polled = true
+  let release
+  const gate = new Promise((r) => (release = r))
+  const reports = []
+  let hold = false
+  b.hub.reportQueue = async (thread, body) => {
+    reports.push(body)
+    if (hold) {
+      hold = false
+      await gate
+    }
+  }
+  await b.enqueue(st, '2', { text: 'one', messageId: '10', ackReplyTo: '10' })
+  await b.enqueue(st, '2', { text: 'two', messageId: '11', ackReplyTo: '11' })
+  await b.flushQueueReports()
+  reports.length = 0
+  hold = true
+  // An earlier outcome is waiting to be said, so the report in flight carries a list already.
+  b.recordLeft(st, '2', { id: 'old-0', messageId: '9', outcome: 'removed' })
+  await b.enqueue(st, '2', { text: 'three', messageId: '12', ackReplyTo: '12' })
+  const flight = b.flushQueueReports()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(reports.length, 1)
+  // Both queued messages are removed while that report is on its way.
+  const q = st.queues.get('2')
+  for (const item of [...q]) {
+    q.splice(q.indexOf(item), 1)
+    b.recordItemLeft(st, '2', item, 'removed')
+    b.queueChanged(st, '2')
+  }
+  release()
+  await flight
+  await b.flushQueueReports()
+  const left = reports.flatMap((r) => r.left.map((e) => e.messageId))
+  assert.deepEqual([...new Set(left)].sort(), ['10', '11', '12', '9'], 'every outcome reached the hub')
+  assert.deepEqual(reports.at(-1).items, [], 'the last report is the empty list')
+  assert.deepEqual(b.qs(st).left.get('2') ?? [], [])
+})
+
+test('an outcome recorded while the hub was away is said again at connect', async () => {
+  const { b, st } = standIn()
+  b.polled = true
+  const sweeps = []
+  let fail = true
+  b.hub.sweepQueues = async (threads) => {
+    sweeps.push(threads)
+    if (fail) throw new Error('hub unreachable')
+    return { threads: threads.length, emptied: 0, refused: [] }
+  }
+  // The item was removed (no list left), and its outcome never reached the hub.
+  b.recordLeft(st, '2', { id: 'q1-0', messageId: '10', outcome: 'removed' })
+  st.queues.set('2', [])
+  await assert.rejects(() => b.sweepQueues(), /unreachable/)
+  assert.deepEqual(sweeps[0].map((t) => [t.thread, t.left.map((e) => e.messageId)]), [['2', ['10']]])
+  assert.equal(b.qs(st).left.get('2')?.length, 1, 'not forgotten until the hub took it')
+  fail = false
+  await b.sweepQueues()
+  assert.deepEqual(sweeps[1][0].left.map((e) => e.messageId), ['10'])
+  assert.equal(b.qs(st).left.get('2')?.length ?? 0, 0)
+})
+
+test('deleting one message of a merged item leaves a plain item that is not reported as merged', async () => {
+  const { b, st, calls, click } = standIn()
+  b.polled = true
+  const edits = []
+  b.hub.editMessage = async (channel, id, content) => edits.push({ id, content })
+  await b.enqueue(st, '2', { text: 'one', messageId: '10', ackReplyTo: '10' })
+  await b.enqueue(st, '2', { text: 'two', messageId: '11', ackReplyTo: '11' })
+  await b.queueAction(click('merge', 'all'))
+  const [merged] = st.queues.get('2')
+  assert.equal(merged.parts.length, 2)
+
+  await b.onMessageDelete({ id: '10' })
+  const q = st.queues.get('2')
+  assert.equal(q.length, 1)
+  assert.equal(q[0].parts, undefined, 'one message left is no merge')
+  assert.equal(q[0].messageId, '11')
+  assert.equal(q[0].text, 'two')
+  await b.flushQueueReports()
+  const item = calls.report.at(-1).body.items[0]
+  assert.equal(item.messageId, '11')
+  assert.equal(item.parts, undefined)
+  assert.match(edits.at(-1).content, /Queued at position 1/)
+
+  // When it is sent it is a plain delivery, not part of a merge.
+  st.turn = null
+  st.currentChannelId = null
+  st.firstmatePane = { pane_id: 'p1', agent_status: 'idle' }
+  b.deliver = async () => ({ ok: true })
+  await b.deliverNextQueued(st, '2')
+  await b.flushQueueReports()
+  const delivered = calls.report.flatMap((r) => r.body.left).filter((e) => e.outcome === 'delivered')
+  assert.deepEqual(delivered.map((e) => [e.messageId, e.mergedInto ?? null]), [['11', null]])
 })

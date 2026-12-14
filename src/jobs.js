@@ -149,7 +149,8 @@ export class JobReporter {
       this.records.delete(rec.key)
       return true
     }
-    const body = this.body(rec, { label: rec.label, state: outcome.state, error: outcome.error, extra })
+    // A stop that was carried out says so in every try of its last report, also a retry the poll makes.
+    const body = this.body(rec, { label: rec.label, state: outcome.state, error: outcome.error, extra: { ...rec.cancelAnswer, ...extra } })
     try {
       await this.hub.putJob(rec.thread, rec.id, body)
     } catch (e) {
@@ -230,6 +231,15 @@ export class JobReporter {
     try {
       // Thread, job and run must all match the run registered here.
       rec = [...this.records.values()].find((r) => r.thread === job.thread_id && r.id === job.id && r.runId && r.runId === job.run_id && !r.skip)
+      // The run was stopped for this very request and only its report did not
+      // get through: say it again, never stop the run a second time.
+      if (rec?.cancelAnswer?.cancel_id === cancelId) {
+        await this.chained(async () => {
+          const done = await this.end(rec, { state: 'failed', error: 'Stopped' })
+          if (done) this.remember(cancelId)
+        })
+        return
+      }
       if (!rec || !rec.cancellable) {
         await this.answer(job, cancelId, { result: 'failed', error: 'This run is not active in the bridge', state: job.state === 'stalled' ? 'stalled' : 'running' })
         return
@@ -242,6 +252,7 @@ export class JobReporter {
       }
       if (outcome?.ok) {
         if (rec.run) rec.run.outcome = { state: 'failed', error: 'Stopped' }
+        rec.cancelAnswer = { cancel_id: cancelId, cancel_result: 'cancelled' }
         await this.chained(async () => {
           // The answer is the card's last report: this run is over.
           const done = await this.end(rec, { state: 'failed', error: 'Stopped' }, { cancel_id: cancelId, cancel_result: 'cancelled' })

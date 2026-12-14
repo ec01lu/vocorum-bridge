@@ -131,6 +131,29 @@ test('a worker thread says which worker it is, and a routine is marked', async (
   fs.writeFileSync(summaryFile, JSON.stringify({ schema: 'fm-secondmate-home-summary.v1', active_children: [], endpoints: [] }))
 })
 
+test('a routine is marked even when a person already set the thread\'s line', async (t) => {
+  if (needs(t)) return
+  const summaryFile = path.join(env.home, 'state', 'home-summary.json')
+  const alpha = await env.channel('alpha')
+  // The thread exists with a line a person wrote, before the worker is known as a routine.
+  const thread = await env.hub.bot(env.bot.secret).createThread(alpha.id, 'weekly-sweep')
+  await env.owner.req('PATCH', `/client/channels/${thread.id}`, { role_line: 'Kept by hand' })
+  fs.writeFileSync(
+    summaryFile,
+    JSON.stringify({
+      schema: 'fm-secondmate-home-summary.v1',
+      active_children: [{ id: 'w3', name: 'weekly-sweep', kind: 'routine', repo: 'alpha' }],
+      endpoints: [{ id: 'w3', state: 'working', endpoint: { target: 'default:w1:p7', exists: true } }],
+    }),
+  )
+  const meta = await waitFor(async () => {
+    const m = await metaOf(thread.id)
+    return m.lifecycle === 'routine' ? m : null
+  }, { what: 'the routine mark' })
+  assert.equal(meta.role_line, 'Kept by hand', 'the person\'s line is kept')
+  fs.writeFileSync(summaryFile, JSON.stringify({ schema: 'fm-secondmate-home-summary.v1', active_children: [], endpoints: [] }))
+})
+
 function standIn(setThreadMeta) {
   const calls = { get: 0, set: [] }
   const b = new Bridge({ hub: { stateDir: env.root }, herdr: { pollMs: 1000 }, homes: [] }, { log: () => {} })

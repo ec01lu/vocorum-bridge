@@ -151,7 +151,7 @@ test('a call with no Decisions table is one written answer, and the next call is
   }
   await env.owner.req('POST', `/client/threads/${run.thread.id}/workspace/status/actions`, { v: item.v, name: 'briefing', data })
   await waitFor(() => env.fake.prompts.length > before, { what: 'the written answer' })
-  assert.match(env.fake.prompts.at(-1).text, /About plain-call: ship the beta branch\n\nWorkspace status: answers/)
+  assert.match(env.fake.prompts.at(-1).text, /About plain-call: ship the beta branch\.\n\nWorkspace status: answers/)
 })
 
 test('a call nobody answered is closed when it clears', async (t) => {
@@ -175,6 +175,7 @@ test('blocked and a pane waiting for an answer keep the plain Question line', as
 
 function standIn({ publish }) {
   const posts = []
+  const closes = []
   const b = new Bridge({ hub: { stateDir: env.root }, herdr: { pollMs: 1000 }, homes: [] }, { log: () => {} })
   b.hub = {
     publishBriefing: publish,
@@ -183,6 +184,9 @@ function standIn({ publish }) {
       return { id: `m${posts.length}` }
     },
     getChannel: async () => ({ id: '2', parent_id: '1', type: 11, name: 'a thread' }),
+    closeWorkspaceItem: async (channel, item) => {
+      closes.push({ channel, item })
+    },
   }
   b.broker = async (_st, id) => id
   b.ownerId = '9'
@@ -201,9 +205,14 @@ function standIn({ publish }) {
     firstmatePane: { pane_id: 'p1', agent_status: 'idle' },
     waiting: null,
     question: null,
+    cursors: new Map(),
+    verbosity: new Map(),
+    bannered: new Set(),
+    mergeAuto: new Map(),
+    workers: new Map(),
   }
   b.homes.set('h', st)
-  return { b, st, posts, home }
+  return { b, st, posts, home, closes }
 }
 
 test('a Send from an older page version is not typed as the current call\'s answer', async () => {
@@ -332,4 +341,138 @@ test('the status line keeps its key, and now yields the task, the state and when
   assert.equal(readHomeStatus(home), 'status: the home needs a decision: pick one')
   fs.writeFileSync(path.join(home, 'state', 'x-task.status'), 'done [at=2]: ok\n')
   assert.equal(readHomeStatus(home), null)
+})
+
+const sendOf = (answer = 'ship it', v = 1) => ({ name: 'briefing', item: 'status', v, data: { answers: [{ id: 'call', state: 'answered', answer }] } })
+const sendClick = (id = 'click') => ({ id, channel_id: '2', data: { custom_id: 'ws:status:1:send' }, member: { user: { id: '9' } } })
+
+test('a Send is typed once: not again after a restart, nor when two Sends overlap', async () => {
+  const { b, st } = standIn({ publish: async () => ({ v: 1 }) })
+  const typed = []
+  const deferred = []
+  let release
+  const gate = new Promise((r) => (release = r))
+  b.deliver = async (_st, _info, _channel, text) => {
+    typed.push(text)
+    await gate
+    return { ok: true }
+  }
+  b.hub.workspaceAction = async () => sendOf()
+  b.hub.deferInteraction = async (i) => deferred.push(i.id)
+  st.question = { key: 'k', channelId: '2', briefing: { item: 'status', v: 1, task: 'call-b', answered: false } }
+  // Two Sends while the first turn is still being typed.
+  const first = b.workspaceAction(sendClick('one'))
+  const second = b.workspaceAction(sendClick('two'))
+  await new Promise((r) => setTimeout(r, 20))
+  release()
+  await Promise.all([first, second])
+  assert.equal(typed.length, 1, 'typed once')
+  assert.deepEqual(deferred.sort(), ['one', 'two'], 'both clicks are answered')
+  // The answered mark is on disk before the hub is told: a restart keeps it.
+  const saved = JSON.parse(fs.readFileSync(b.stateFile, 'utf8'))
+  assert.equal(saved.homes.h.question.briefing.answered, true)
+
+  // A restarted bridge is given the same Send again (its click was never acknowledged).
+  const again = standIn({ publish: async () => ({ v: 1 }) })
+  const typedAgain = []
+  again.b.deliver = async (_st, _info, _channel, text) => (typedAgain.push(text), { ok: true })
+  again.b.hub.workspaceAction = async () => sendOf()
+  again.b.hub.deferInteraction = async () => {}
+  again.st.question = saved.homes.h.question
+  await again.b.workspaceAction(sendClick('after-restart'))
+  assert.deepEqual(typedAgain, [])
+})
+test('a call that clears is closed, and the same call again is a new page', async () => {
+  let published = 0
+  const { b, st, home, closes, posts } = standIn({ publish: async () => ({ v: ++published }) })
+  await b.refreshWaiting(st)
+  assert.equal(published, 1)
+  assert.equal(st.question.briefing.v, 1)
+  // The call clears: its page is closed and nothing is remembered of it.
+  fs.writeFileSync(path.join(home, 'state', 'a-task.status'), 'done [at=1]: ok\n')
+  await b.refreshWaiting(st)
+  assert.equal(closes.length, 1)
+  assert.equal(st.waiting, null)
+  assert.equal(st.question, null)
+  // The same words again are a new call.
+  fs.writeFileSync(path.join(home, 'state', 'a-task.status'), `needs-decision [at=${Math.floor(Date.now() / 1000)}]: Which one?\n`)
+  await b.refreshWaiting(st)
+  assert.equal(published, 2)
+  assert.ok(st.waiting)
+  assert.equal(st.question.briefing.v, 2)
+
+  // The hold turns into a plain block: the page nobody can answer is closed, the line is posted.
+  fs.writeFileSync(path.join(home, 'state', 'a-task.status'), `blocked [at=${Math.floor(Date.now() / 1000)}]: need a token\n`)
+  await b.refreshWaiting(st)
+  assert.equal(closes.length, 2)
+  assert.equal(st.question.briefing, undefined)
+  assert.match(posts.at(-1).content, /need a token/)
+})
+
+// Crew chat's own test report (src/serve/reader.rs): the rows it reads as boxes.
+const CREW_CHAT_REPORT = `# Shorts numbering
+
+## Decision needed
+
+| # | Question | Options | Recommended |
+|---|---|---|---|
+| 1 | How Shorts number picks | 1..N per Short · blog ranks (1, 3, 10) | **1..N** |
+| 2 | Keep "under $N" titles? | Keep, thresholds with a wide margin · Drop them · Add dated prices | **Keep, wide margin, re-check weekly** |
+| 3 | Install the server unit? | Unit (starts with WSL) · always-on setting only | Unit: Windows cannot start the server itself |
+| 4 | Adopt [the style](https://x.example/a)? | \`yes\` · no | Maybe later |
+
+## Details
+
+| Thing | Check |
+|---|---|
+| a | ✓ |
+`
+
+test('the Decisions table is split as crew chat splits it: first-word match, links and code as words', () => {
+  const d = decisionsOf(CREW_CHAT_REPORT)
+  assert.equal(d.length, 4)
+  assert.deepEqual(d[0], { id: 'D1', question: 'How Shorts number picks', options: ['1..N per Short', 'blog ranks (1, 3, 10)'], recommended: 0 })
+  // "**Keep**, wide margin" is the one option that starts with Keep: no fourth option is made up.
+  assert.deepEqual(d[1].options, ['Keep, thresholds with a wide margin', 'Drop them', 'Add dated prices'])
+  assert.equal(d[1].recommended, 0)
+  assert.equal(d[2].options[d[2].recommended], 'Unit (starts with WSL)')
+  assert.equal(d[3].question, 'Adopt the style?')
+  assert.deepEqual(d[3].options, ['Maybe later', 'yes', 'no'])
+  assert.equal(d[3].recommended, 0)
+  // A first word two options share is no match: the recommendation is added first.
+  const two = decisionsOf('## Decisions\n\n| Question | Options | Recommended |\n|---|---|---|\n| Which? | Keep it · Keep that · Drop | **Keep, wide** |\n')
+  assert.deepEqual(two[0].options, ['Keep, wide', 'Keep it', 'Keep that', 'Drop'])
+  assert.equal(two[0].recommended, 0)
+})
+
+test('a report as large as crew chat reads is read, and two rows with one id make two valid items', () => {
+  const home = path.join(env.root, 'big-home')
+  fs.mkdirSync(path.join(home, 'data', 'big'), { recursive: true })
+  const filler = '\nSome words in the report.'.repeat(12_000)
+  fs.writeFileSync(path.join(home, 'data', 'big', 'report.md'), `# R\n${filler}\n\n## Decisions\n\n| # | Question | Options | Recommended |\n|---|---|---|---|\n| 1 | One? | a · b | **a** |\n| 1 | Two? | c · d | **d** |\n`)
+  assert.ok(fs.statSync(path.join(home, 'data', 'big', 'report.md')).size > 256 * 1024)
+  const found = readDecisions(home, 'big')
+  assert.equal(found.length, 2)
+  const briefing = buildBriefing({ task: 'big', body: 'x', decisions: found })
+  const ids = briefing.sections[0].items.map((i) => i.id)
+  assert.equal(new Set(ids).size, 2, 'the hub refuses two items with one id')
+  assert.deepEqual(briefing.sections[0].items.map((i) => i.title), ['D1 · One?', 'D1 · Two?'])
+  const answers = briefing.sections[0].items.map((i, n) => ({ id: i.id, title: i.title, state: 'answered', answer: ['a', 'd'][n] }))
+  assert.equal(answerTurn({ task: 'big', data: { answers } }).split('\n')[0], 'About big: D1 a, D1 d.')
+})
+
+test('the answer line reads as crew chat\'s does: one space, one full stop, none doubled', () => {
+  const line = (answers) => answerTurn({ task: 't', data: { answers } }).split('\n')[0]
+  const a = (id, state, answer = null) => ({ id, state, answer })
+  // Nothing answered yet: no gap before what is left open.
+  assert.equal(line([a('D1', 'open')]), 'About t: Left open: D1.')
+  assert.equal(line([a('D1', 'open'), a('D2', 'open')]), 'About t: Left open: D1, D2.')
+  // A written answer, skipped or given, ends in a full stop like crew chat's line.
+  assert.equal(line([a('call', 'skipped')]), 'About t: skipped.')
+  assert.equal(line([a('call', 'answered', 'ship the beta branch')]), 'About t: ship the beta branch.')
+  assert.equal(line([a('call', 'answered', 'ship it!')]), 'About t: ship it!')
+  // An option that ends in punctuation is not given a second mark.
+  assert.equal(line([a('D1', 'answered', 'Keep it?')]), 'About t: D1 keep it?')
+  assert.equal(line([a('D1', 'answered', 'Yes'), a('D2', 'answered', 'No.')]), 'About t: D1 yes, D2 no.')
+  assert.equal(line([a('D1', 'answered', 'Yes'), a('D2', 'open')]), 'About t: D1 yes. Left open: D2.')
 })

@@ -110,6 +110,43 @@ test('a stop that did not stop the run says so, and the run keeps going', async 
   assert.equal(ended.run_id, job.run_id)
 })
 
+test('a stop that did not stop the run leaves the queue as it was', async (t) => {
+  if (needs(t)) return
+  fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${run.thread.id} #alpha]\na run with a queue`))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Queued behind me.', tool: {}, stopReason: 'toolUse' }))
+  const job = await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'running' && j.cancellable && !j.cancel), { what: 'the run' })
+  await waitFor(async () => (await env.owner.req('GET', `/client/overview`)).sessions?.find((s) => s.id === run.thread.id)?.sendChoice === true, { what: 'sendChoice' })
+  const queued = await env.owner.req('POST', `/client/channels/${run.thread.id}/messages`, { content: 'still wanted', delivery: 'queue' })
+  const queueOf = () => env.owner.req('GET', `/client/threads/${run.thread.id}/queue`)
+  await waitFor(async () => (await queueOf()).total === 1, { what: 'the queued item' })
+  pane().agent_status = 'working'
+  bridge.stopWaitMs = 700
+  try {
+    await cancel(run.thread.id, 'turn', job.run_id)
+    await waitFor(async () => {
+      const j = (await jobsOf(run.thread.id)).find((x) => x.id === 'turn' && x.run_id === job.run_id)
+      return j?.cancel?.state === 'failed'
+    }, { what: 'the refused stop' })
+  } finally {
+    bridge.stopWaitMs = undefined
+    pane().agent_status = 'idle'
+  }
+  // The run is still going, so its queue is untouched: still listed, still
+  // waiting, no "Removed from queue" and no removed outcome.
+  assert.equal((await queueOf()).total, 1)
+  const st = [...bridge.homes.values()][0]
+  assert.equal(st.queues.get(run.thread.id)?.length, 1)
+  const msgs = await env.messages(run.thread.id, 100)
+  assert.ok(!msgs.some((m) => m.content === '-# Removed from queue'))
+  assert.notEqual(msgs.find((m) => m.id === queued.id)?.delivery_outcome, 'removed')
+  // Clear it by hand and close the run.
+  const item = (await queueOf()).items[0]
+  await env.owner.req('POST', `/client/threads/${run.thread.id}/queue/actions`, { action: 'remove', item: item.id })
+  await waitFor(async () => (await queueOf()).total === 0, { what: 'the queue emptied' })
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Queue run done.' }))
+  await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'done' && j.run_id === job.run_id), { what: 'the run ends on its own' })
+})
+
 test('a worker is a card without a stop, running then done when it leaves', async (t) => {
   if (needs(t)) return
   const summaryFile = path.join(env.home, 'state', 'home-summary.json')
@@ -242,4 +279,63 @@ test('a stop request for a run that is not registered here is refused, never gue
   assert.equal(puts[0].body.run_id, 'run-from-before')
   assert.equal(puts[0].body.state, 'running')
   assert.match(puts[0].body.cancel_error, /not active/)
+})
+
+test('a transient error on the cancel report is retried with the cancel answer, and the run is not stopped twice', async () => {
+  const puts = []
+  let fail = true
+  const run = { outcome: null }
+  const hub = {
+    putJob: async (thread, id, body) => {
+      puts.push({ thread, id, body })
+      if (fail && body.cancel_result === 'cancelled') {
+        fail = false
+        throw new Error('fetch failed')
+      }
+    },
+    jobCancellations: async () => ({ jobs: [{ id: 'turn', thread_id: '9', run_id: 'run-1', state: 'running', label: 'Firstmate is working', cancel: { id: 'c-1', state: 'requested' } }] }),
+  }
+  let now = 1_000_000
+  const jobs = new JobReporter(hub, { log: () => {}, now: () => now })
+  jobs.enable({ jobs: true, cancel: true })
+  await jobs.sync([{ key: 'k', thread: '9', id: 'turn', label: 'Firstmate is working', state: 'running', runId: 'run-1', run, cancellable: true }])
+  let stops = 0
+  const stop = async () => {
+    stops += 1
+    return { ok: true }
+  }
+  await jobs.readCancellations(stop)
+  assert.equal(stops, 1)
+  const first = puts.at(-1).body
+  assert.equal(first.cancel_result, 'cancelled')
+  // The hub wakes the bot again for the same request: the run is not stopped twice, the answer is sent again.
+  await jobs.readCancellations(stop)
+  assert.equal(stops, 1, 'stopped once')
+  const retried = puts.at(-1).body
+  assert.equal(retried.cancel_id, 'c-1')
+  assert.equal(retried.cancel_result, 'cancelled')
+  assert.equal(retried.state, 'failed')
+  assert.equal(jobs.records.size, 0)
+
+  // The same through the poll's own retry of a card that did not close.
+  const again = []
+  let failAgain = true
+  const hub2 = {
+    putJob: async (thread, id, body) => {
+      again.push(body)
+      if (failAgain && body.cancel_result === 'cancelled') {
+        failAgain = false
+        throw new Error('fetch failed')
+      }
+    },
+    jobCancellations: hub.jobCancellations,
+  }
+  const jobs2 = new JobReporter(hub2, { log: () => {}, now: () => now })
+  jobs2.enable({ jobs: true, cancel: true })
+  await jobs2.sync([{ key: 'k', thread: '9', id: 'turn', label: 'Firstmate is working', state: 'running', runId: 'run-1', run: { outcome: null }, cancellable: true }])
+  await jobs2.readCancellations(stop)
+  now += 11_000
+  await jobs2.sync([])
+  assert.equal(again.at(-1).cancel_result, 'cancelled', 'the poll retry carries the cancel answer too')
+  assert.equal(again.at(-1).cancel_id, 'c-1')
 })

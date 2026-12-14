@@ -69,6 +69,7 @@ const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
 const OUTBOX_MAX = 200
 const OUTBOX_ATTEMPTS = 100
+const OUTBOX_MAX_AGE_MS = 24 * 60 * 60_000
 const LOG_EVERY_MS = 5 * 60_000
 const TYPING_REFRESH_MS = 6_500
 // Kimaki's message flags: bot lines are silent, a footer or an error notifies.
@@ -173,6 +174,7 @@ export class Bridge {
     this.catchUpNeeded = false
     this.firstConnect = true
     this.seen = new Map()
+    this.plainTakes = new Map()
     this.inFlight = new Set()
     this.logTimes = new Map()
     this.outbox = []
@@ -183,9 +185,12 @@ export class Bridge {
     this.activityRenewing = false
     this.activityChain = Promise.resolve()
     this.jobs = new JobReporter(null, { log: (m) => this.log(m) })
-    // null: not known yet, 'yes' or 'no' as this connection's hub showed. A Briefing answer taken, by page version and text, so a Send the hub re-gives is not typed twice.
+    // null: not known yet, 'yes' or 'no' as this connection's hub showed.
     this.briefingState = null
-    this.briefingTaken = new Map()
+    // A Briefing Send being typed, by page version, so a second one waits for it.
+    this.briefingSends = new Map()
+    this.stopReadsReady = false
+    this.stopReadPending = false
     // Thread metadata: the same probe (null, 'yes', 'no'), and what was set per thread.
     this.metaState = null
     this.metaSet = new Map()
@@ -237,6 +242,9 @@ export class Bridge {
         // The run's id at the hub, so a restart mid-turn goes on with the same card.
         jobRun: st.jobRun ? { runId: st.jobRun.runId, channelId: st.jobRun.channelId } : null,
         question: st.question ?? null,
+        // Prompts held for their turn: promised to the person (a Briefing's
+        // Send is acknowledged once it is held), so a restart keeps them.
+        pending: st.pending.length ? st.pending : undefined,
       }
     }
     const value = {
@@ -322,6 +330,7 @@ export class Bridge {
     // layout is known (see catchUp), not left to the gateway's replay buffer.
     this.catchUpNeeded = true
     await this.reconcile()
+    await this.primePanes()
     await this.sayHello()
     await this.registerCommands()
     this.firstConnect = false
@@ -368,6 +377,9 @@ export class Bridge {
     // Live jobs: the run and the workers as cards; with both stop features the
     // owner's stop on a run is read here and mapped to /abort.
     this.jobs.enable({ jobs: this.hubCaps.features.has('jobs'), cancel: this.hubCaps.features.has('job-cancel') && this.hubCaps.features.has('job-cancel-hook') })
+    // A stop asked for while the bridge was down is read once the run's card is
+    // registered (the next syncJobs): read now, it would find no run to stop.
+    this.stopReadsReady = false
     this.readStopRequests()
     if (this.hubCaps.features.has('delivery')) await this.sweepQueues().catch((e) => this.logOnce('queue-sweep', `could not report the queue at connect (${e.message}); will report as it changes`))
   }
@@ -406,12 +418,8 @@ export class Bridge {
       const waiting = this.isWaiting(st)
       const activeId = st.turn?.channelId ?? st.currentChannelId ?? st.awaiting?.channelId ?? null
       if (activeId) {
-        const startedAt = Math.round(Number(st.turn?.startedAt))
-        put(activeId, {
-          running: true,
-          waiting,
-          ...(Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
-        })
+        const startedAt = this.runStartedAt(st)
+        put(activeId, { running: true, waiting, ...(startedAt && { startedAt }) })
       } else if (waiting && st.waiting?.channelId) {
         put(st.waiting.channelId, { waiting: true })
       }
@@ -420,6 +428,15 @@ export class Bridge {
       }
     }
     return [...entries].map(([id, state]) => ({ id, ...state }))
+  }
+
+  // When the run began, if known: the turn's own start, or the prompt Pi
+  // recorded for the run in progress (before its first answer step, and after
+  // a restart that found the turn already open). Never a guess before Pi
+  // recorded the prompt.
+  runStartedAt(st) {
+    const at = Math.round(Number(st.turn?.startedAt ?? (st.currentChannelId ? st.lastPromptAt : null)))
+    return Number.isSafeInteger(at) && at > 0 ? at : null
   }
 
   async reportActivity() {
@@ -588,7 +605,7 @@ export class Bridge {
         runGen: 0,
         turn: null,
         awaiting: null,
-        pending: [],
+        pending: Array.isArray(saved.pending) ? saved.pending.filter((p) => p && typeof p.channelId === 'string' && typeof p.text === 'string') : [],
         bannered: new Set(Array.isArray(saved.bannered) ? saved.bannered : []),
         pendingTools: new Map(),
         // The queue survives a restart: an acked item is a promise.
@@ -761,30 +778,7 @@ export class Bridge {
     if (this.polling || this.stopping) return
     this.polling = true
     try {
-      if (!this.herdr && Date.now() >= this.herdrRetryAt) {
-        this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
-        await this.connectHerdr()
-      }
-      let panes = []
-      if (this.herdr) {
-        try {
-          panes = await this.herdr.paneList()
-        } catch (e) {
-          this.log(`herdr pane list error: ${e.message}; rediscovering in ${HERDR_RETRY_MS}ms`)
-          this.herdr.close()
-          this.herdr = null
-          this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
-        }
-      }
-
-      if (Date.now() - this.lastReconcile > (this.cfg.herdr.reconcileMs || 30_000)) {
-        try {
-          await this.reconcile()
-        } catch (e) {
-          this.log(`reconcile error: ${e.message}`)
-        }
-      }
-
+      const panes = await this.scanPanes()
       for (const st of this.homes.values()) {
         await this.pollHome(st, panes)
       }
@@ -799,6 +793,53 @@ export class Bridge {
       this.polled = true
       await this.flushQueueReports()
       await this.syncJobs()
+    } finally {
+      this.polling = false
+    }
+  }
+
+  // Herdr and its panes, rediscovered when it is away: the panes every home's
+  // delivery and run state depend on.
+  async scanPanes() {
+    if (!this.herdr && Date.now() >= this.herdrRetryAt) {
+      this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
+      await this.connectHerdr()
+    }
+    let panes = []
+    if (this.herdr) {
+      try {
+        panes = await this.herdr.paneList()
+      } catch (e) {
+        this.log(`herdr pane list error: ${e.message}; rediscovering in ${HERDR_RETRY_MS}ms`)
+        this.herdr.close()
+        this.herdr = null
+        this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
+      }
+    }
+
+    if (Date.now() - this.lastReconcile > (this.cfg.herdr.reconcileMs || 30_000)) {
+      try {
+        await this.reconcile()
+      } catch (e) {
+        this.log(`reconcile error: ${e.message}`)
+      }
+    }
+    return panes
+  }
+
+  // Before a hello: the hub gives the messages owed to this machine again the
+  // moment it answers, and taking one needs herdr and the firstmate pane. The
+  // panes are read (and each home's session attached) first, so a message sent
+  // while the bridge was down is delivered instead of refused as "not running".
+  async primePanes() {
+    while (this.polling && !this.stopping) await new Promise((r) => setTimeout(r, 25))
+    if (this.stopping) return
+    this.polling = true
+    try {
+      const panes = await this.scanPanes()
+      for (const st of this.homes.values()) await this.pollHome(st, panes)
+    } catch (e) {
+      this.log(`pane scan before hello failed: ${e.message}`)
     } finally {
       this.polling = false
     }
@@ -855,17 +896,22 @@ export class Bridge {
     const statusKey = hold?.key ?? null
     const key = blocked ? `pane:${st.firstmatePane?.pane_id ?? 'blocked'}` : statusKey
     if (!key) {
-      if (st.waiting) {
+      if (st.waiting || st.question) {
         st.waiting = null
+        // The call is over: its page is closed unless it was answered, and the
+        // same words later are a new call, not this one still standing.
+        await this.closeCall(st)
+        st.question = null
         this.markDirty()
         this.activityChanged()
-        await this.closeCall(st)
       }
       return
     }
     if (st.waiting?.key === key) return
     if (st.question?.key === key) {
+      // The same call after a restart: waiting again, nothing to post.
       st.waiting = { key, channelId: st.question.channelId }
+      this.activityChanged()
       return
     }
     const channelId = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
@@ -883,6 +929,9 @@ export class Bridge {
         return
       }
     }
+    // A different call that is not a page: the page of the one it replaces
+    // would keep a Send nobody reads.
+    await this.closeCall(st)
     const who = this.ownerId ? ` <@${this.ownerId}>` : ''
     const reason = key.startsWith('pane:')
       ? 'firstmate is waiting for an answer in its pane'
@@ -923,7 +972,14 @@ export class Bridge {
     try {
       if (!fresh) {
         const now = (await this.hub.getThreadMeta(threadId))?.threads?.[0]
-        if (now?.role_line) return
+        if (now?.role_line) {
+          // A line a person set stays. The routine mark is a separate field: it
+          // is still said, unless the thread is marked already.
+          if (routine === undefined || now.lifecycle === 'routine') return
+          await this.hub.setThreadMeta(threadId, { routine })
+          this.metaState = 'yes'
+          return
+        }
       }
       await this.hub.setThreadMeta(threadId, { role_line: roleLine, ...(routine === undefined ? {} : { routine }) })
       this.metaState = 'yes'
@@ -1006,15 +1062,28 @@ export class Bridge {
     if (call.v && asked.v !== call.v) return
     const text = answerTurn({ task: call.task, data: asked.data })
     const key = `${channelId}:${item}:${asked.v}`
-    if (this.briefingTaken.get(key) !== text) {
-      const d = await this.deliver(st, info, channelId, text, [])
-      // deliver already said why in the thread; the page stays unsent.
-      if (d.ok === false && !d.held) return
-      this.briefingTaken.set(key, text)
-      if (this.briefingTaken.size > 200) this.briefingTaken.delete(this.briefingTaken.keys().next().value)
-      call.answered = true
-      this.markDirty()
+    // Another Send of this page is being typed: wait for it, then see whether it took.
+    while (this.briefingSends.has(key)) await this.briefingSends.get(key).catch(() => {})
+    // One Send per page version: typed once, then only acknowledged. The mark
+    // is saved before the hub is told, so a Send the hub gives again after a
+    // restart (its click was never acknowledged) is not typed a second time.
+    if (!call.answered) {
+      const typing = (async () => {
+        const d = await this.deliver(st, info, channelId, text, [])
+        // deliver already said why in the thread; the page stays unsent.
+        if (d.ok === false && !d.held) return
+        call.answered = true
+        this.markDirty()
+        this.saveState()
+      })()
+      this.briefingSends.set(key, typing)
+      try {
+        await typing
+      } finally {
+        this.briefingSends.delete(key)
+      }
     }
+    if (!call.answered) return
     await this.hub.deferInteraction(interaction).catch((e) => this.log(`could not answer a page's Send: ${e.message}`))
   }
 
@@ -1036,6 +1105,8 @@ export class Bridge {
     const channel = this.channelFromPrompt(st, lastUser.text)
     st.currentChannelId = channel
     st.lastChannelId = channel
+    // The run began when Pi recorded its prompt, not when this process looked.
+    st.lastPromptAt = Number(lastUser.timestamp) || st.lastPromptAt
   }
 
   channelFromPrompt(st, text) {
@@ -1056,7 +1127,8 @@ export class Bridge {
 
   // An open turn, or a pane still working before the first entry appears.
   isBusy(st) {
-    if (st.turn || st.currentChannelId || st.awaiting) return true
+    // A stop being confirmed: what waits stays put until the pane has said whether the run ended.
+    if (st.turn || st.currentChannelId || st.awaiting || st.jobHold) return true
     const status = st.firstmatePane?.agent_status
     return status === 'working'
   }
@@ -1097,6 +1169,8 @@ export class Bridge {
         if (st.awaiting?.channelId === st.currentChannelId) st.awaiting = null
         st.turn = null
         st.lastPromptAt = Number(e.timestamp) || Date.now()
+        // The clock starts here, not at the next 10 s report.
+        this.activityChanged()
         continue
       }
       if (e.type !== 'message' || e.role !== 'assistant') {
@@ -1279,7 +1353,7 @@ export class Bridge {
       const sent = await this.hub.sendMessage(target, content, { replyTo, flags, nonce })
       return sent?.id ?? true
     } catch (e) {
-      this.queueOutbox(target, content, e, { nonce, flags })
+      this.queueOutbox(target, content, e, { nonce, flags, replyTo })
       return false
     }
   }
@@ -1295,10 +1369,10 @@ export class Bridge {
     }
   }
 
-  queueOutbox(channelId, content, error, { nonce = null, flags = SILENT_FLAGS } = {}) {
+  queueOutbox(channelId, content, error, { nonce = null, flags = SILENT_FLAGS, replyTo = null } = {}) {
     if (this.outbox.length >= OUTBOX_MAX) this.outbox.shift()
     if (this.outbox.length === 0) this.log(`hub did not take a post (${error?.message ?? error}); holding it to retry`)
-    this.outbox.push({ channelId, content, nonce, flags, attempts: 0, at: Date.now() })
+    this.outbox.push({ channelId, content, nonce, flags, ...(replyTo && { replyTo }), attempts: 0, at: Date.now() })
     this.markDirty()
   }
 
@@ -1307,16 +1381,21 @@ export class Bridge {
     const pending = this.outbox.slice(0, 20)
     for (const item of pending) {
       try {
-        await this.hub.sendMessage(item.channelId, item.content, { nonce: item.nonce ?? null, flags: item.flags ?? SILENT_FLAGS })
+        await this.hub.sendMessage(item.channelId, item.content, { replyTo: item.replyTo ?? null, nonce: item.nonce ?? null, flags: item.flags ?? SILENT_FLAGS })
         const i = this.outbox.indexOf(item)
         if (i >= 0) this.outbox.splice(i, 1)
         this.log(`posted a held message to ${item.channelId}`)
       } catch (e) {
-        item.attempts = (item.attempts ?? 0) + 1
-        if (item.attempts > OUTBOX_ATTEMPTS) {
+        // A hub that is away (no answer, a 5xx, a rate limit) is waited out, so
+        // a reply is not lost to a long outage; one that refuses the post
+        // itself is asked a few more times, then the post is dropped.
+        const refused = e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429
+        if (refused) item.attempts = (item.attempts ?? 0) + 1
+        const expired = Date.now() - (item.at ?? Date.now()) > OUTBOX_MAX_AGE_MS
+        if (item.attempts > OUTBOX_ATTEMPTS || expired) {
           const i = this.outbox.indexOf(item)
           if (i >= 0) this.outbox.splice(i, 1)
-          this.log(`dropping a held message for ${item.channelId} after ${OUTBOX_ATTEMPTS} attempts: ${e.message}`)
+          this.log(`dropping a held message for ${item.channelId} (${expired ? 'held for a day' : `refused ${OUTBOX_ATTEMPTS} times`}): ${e.message}`)
         }
       }
     }
@@ -1372,6 +1451,14 @@ export class Bridge {
     return null
   }
 
+  // A copy of the message held in memory for its turn.
+  isHeld(messageId) {
+    for (const st of this.homes.values()) {
+      if (st.pending.some((item) => item.messageId === messageId)) return true
+    }
+    return false
+  }
+
   receiptForMessage(id) {
     for (const receipt of this.deliveryReceipts.values()) {
       if (receipt.messageId === id) return receipt
@@ -1379,16 +1466,13 @@ export class Bridge {
     return null
   }
 
-  // A newer revision replaces every waiting copy of the same message, so the
-  // prompt runs once and no stale revision is typed first. A queued copy was
-  // already answered accepted when it was queued; its ack line is withdrawn.
-  async dropWaitingCopies(messageId) {
+  // A newer revision replaces a held copy of the same message, so the prompt
+  // runs once and no stale revision is typed first. A queued copy stays where
+  // it is: it was already accepted into the queue.
+  dropHeldCopies(messageId) {
     if (!messageId) return
     for (const st of this.homes.values()) {
       st.pending = st.pending.filter((item) => item.messageId !== messageId)
-      for (let hit = this.queuedItemFor(st, messageId); hit; hit = this.queuedItemFor(st, messageId)) {
-        await this.takeQueued(st, hit)
-      }
     }
     this.markDirty()
   }
@@ -1415,18 +1499,34 @@ export class Bridge {
     if (obligation) {
       this.inFlight.add(key)
       try {
-        if (this.deliveryReceipts.has(key) || this.heldObligation(key)) {
-          // A newer revision is a fenced replacement: the message may be taken
-          // again, and every older waiting copy of it goes first.
-          await this.dropWaitingCopies(m.id)
+        const prior = this.receiptForMessage(m.id)
+        if (this.isHeld(m.id)) {
+          this.dropHeldCopies(m.id)
           this.seen.delete(m.id)
+        } else if (prior && (this.deliveryReceipts.has(key) || this.heldObligation(key))) {
+          // Already typed: the message is taken, so the new revision gets the
+          // answer saved then, and the prompt is not typed a second time.
+          result = { outcome: prior.outcome, reason: prior.reason, sessionId: prior.sessionId }
+        } else {
+          for (const st of this.homes.values()) {
+            if (this.queuedItemFor(st, m.id)) {
+              this.markSeen(m.id)
+              result = { outcome: 'accepted', sessionId: st.sessionId ?? null }
+              break
+            }
+          }
         }
-        result = await this.takeMessage(m)
+        result ??= await this.takeMessage(m)
       } finally {
         this.inFlight.delete(key)
       }
     } else {
-      result = await this.takeMessage(m)
+      // Kept as a promise: a copy that arrives with an obligation while this
+      // take still runs, or after it, is answered with how it went.
+      const take = this.takeMessage(m)
+      this.plainTakes.set(m.id, take)
+      if (this.plainTakes.size > SEEN_MAX) this.plainTakes.delete(this.plainTakes.keys().next().value)
+      result = await take
     }
     // Not a final state: forget the mark so a re-give or catchUp retries.
     if (result.outcome === 'retry') this.seen.delete(m.id)
@@ -1441,9 +1541,14 @@ export class Bridge {
     if (!this.ownerId) return { outcome: 'retry', reason: 'the bridge is not connected to a server yet' }
     if (this.markSeen(m.id)) {
       const prev = this.receiptForMessage(m.id)
-      return prev
-        ? { outcome: prev.outcome, reason: prev.reason, sessionId: prev.sessionId }
-        : { outcome: 'undelivered', reason: 'the message was already taken' }
+      if (prev) return { outcome: prev.outcome, reason: prev.reason, sessionId: prev.sessionId }
+      // Taken with no obligation: the answer is how that take went, and
+      // accepted when the bridge has it (docs/delivery.md, "The bot").
+      const earlier = await this.plainTakes.get(m.id)
+      if (earlier && earlier.outcome !== 'accepted' && earlier.outcome !== 'held') {
+        return { outcome: earlier.outcome, reason: earlier.reason, sessionId: earlier.sessionId }
+      }
+      return { outcome: 'accepted', sessionId: earlier?.sessionId ?? null }
     }
     if (m.author?.bot) return { outcome: 'ignored' }
     if (m.type !== undefined && m.type !== 0 && m.type !== 19) return { outcome: 'ignored' }
@@ -1491,7 +1596,14 @@ export class Bridge {
     // the Kimaki rule decides, a message ending in `queue` or `q`.
     const inThread = Boolean(info.thread)
     const delivery = inThread && (m.delivery === 'queue' || m.delivery === 'fork') ? m.delivery : null
-    const parsed = delivery ? { text: raw, queue: delivery === 'queue' } : inThread ? stripQueueSuffix(raw) : { text: raw, queue: false }
+    // The suffix is the person's way of asking, never part of the prompt (or the
+    // thread name): it is cut whichever way the message was queued.
+    const stripped = stripQueueSuffix(raw)
+    const parsed = delivery
+      ? { text: stripped.text || raw, queue: delivery === 'queue' }
+      : inThread
+        ? stripped
+        : { text: stripped.text || raw, queue: false }
     if (!parsed.text && files.length === 0) return { outcome: 'undelivered', reason: 'the message had no text' }
 
     // Check the pane before opening a thread: a refusal belongs under the
@@ -1714,13 +1826,14 @@ export class Bridge {
   // its own session side by side. A firstmate home has one live session, so a
   // prompt for another conversation waits its turn instead of interrupting and
   // stealing the current answer; the accepted ⚠ row. Nothing is ever dropped.
-  async deliver(st, info, conversationId, text, files = [], messageId = null, obligation = null) {
+  async deliver(st, info, conversationId, text, files = [], messageId = null, obligation = null, messageChannelId = null) {
     const capped = capText(text)
     if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
 
     const running = this.isBusy(st) ? (st.currentChannelId ?? st.awaiting?.channelId ?? null) : null
     if (running && running !== conversationId) {
-      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId, obligation })
+      // messageChannelId: where the message lives, when that is not the thread it runs in (a fork); the receipt names it.
+      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId, obligation, messageChannelId })
       this.markDirty()
       this.log(`${st.home.name}: holding a prompt for ${conversationId} until ${running} finishes`)
       return { ok: true, held: true }
@@ -1797,9 +1910,9 @@ export class Bridge {
 
   // Kimaki's queue ack: a reply to the message with its position, and the
   // "Queued message sent" reply when it starts.
-  async enqueue(st, channelId, { text, messageId, files = [], ackReplyTo = null }) {
+  async enqueue(st, channelId, { text, messageId, files = [], ackReplyTo = null, command = null }) {
     const q = this.queueOf(st, channelId)
-    const item = { id: newItemId(q, messageId ?? 'q'), text, messageId, files, ackId: null, at: Date.now() }
+    const item = { id: newItemId(q, messageId ?? 'q'), text, messageId, files, ackId: null, at: Date.now(), ...(command && { command }) }
     // A thread that merges by itself folds a new message into the one before it.
     const joins = this.qs(st).mergeAuto.get(channelId) === true && q.length > 0 && !q.at(-1).undelivered
     q.push(item)
@@ -1867,18 +1980,18 @@ export class Bridge {
     if (!info) {
       if (next.obligation) {
         await this.settleObligation(
-          { id: next.messageId, channel_id: next.channelId },
+          { id: next.messageId, channel_id: next.messageChannelId ?? next.channelId },
           next.obligation,
           { outcome: 'undelivered', reason: 'the thread for this prompt is no longer available', sessionId: st.sessionId ?? null },
         )
       }
       return
     }
-    const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null)
+    const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null, next.messageChannelId ?? null)
     // Held again by a turn that started meanwhile: it is back in pending.
     if (d.held || !next.obligation) return
     await this.settleObligation(
-      { id: next.messageId, channel_id: next.channelId },
+      { id: next.messageId, channel_id: next.messageChannelId ?? next.channelId },
       next.obligation,
       d.ok ? { outcome: 'accepted', sessionId: st.sessionId ?? null } : { outcome: 'undelivered', reason: d.reason, sessionId: st.sessionId ?? null },
     )
@@ -1921,6 +2034,14 @@ export class Bridge {
       item.files = item.parts.flatMap((p) => p.files ?? [])
       this.recordLeft(st, channelId, { id: part.id, messageId: part.messageId, outcome: 'removed' })
       if (part.ackId) await this.editPost(st, channelId, part.ackId, REMOVED_FROM_QUEUE)
+      if (item.parts.length === 1) {
+        // One message left is no merge: it is a plain item again, linked to its message.
+        const [only] = item.parts
+        const single = { id: only.id, text: only.text, messageId: only.messageId, files: only.files ?? [], ackId: only.ackId, at: only.at, ...(only.command && { command: only.command }) }
+        const at = queue.indexOf(item)
+        if (at >= 0) queue.splice(at, 1, single)
+        if (only.ackId) await this.editPost(st, channelId, only.ackId, queueAck({ position: at + 1 }))
+      }
     } else {
       queue.splice(queue.indexOf(item), 1)
       this.recordItemLeft(st, channelId, item, 'removed')
@@ -1982,6 +2103,13 @@ export class Bridge {
 
   // /abort: stop the run, drop the queue and cancel pending UI, like prompt.ts abort.
   async abortConversation(st, channelId) {
+    await this.stopRun(st, channelId)
+    return this.dropWaiting(st, channelId)
+  }
+
+  // The run itself: the escape key and the run state reset. Nothing waiting is
+  // touched, so a stop that turns out not to have stopped the run costs nothing.
+  async stopRun(st, channelId) {
     if ((st.currentChannelId ?? st.awaiting?.channelId) === channelId) {
       if (!this.herdr || !st.firstmatePane) throw new Error('firstmate is not running in herdr right now')
       try {
@@ -1995,12 +2123,16 @@ export class Bridge {
       if (st.jobRun) st.jobRun.outcome ??= { state: 'failed', error: 'Stopped' }
       st.runGen = (st.runGen ?? 0) + 1
     }
+  }
+
+  // What waits behind the run: prompts held for their turn and the queue.
+  async dropWaiting(st, channelId) {
     const held = st.pending.filter((p) => p.channelId === channelId)
     st.pending = st.pending.filter((p) => p.channelId !== channelId)
     for (const item of held) {
       if (!item.obligation) continue
       await this.settleObligation(
-        { id: item.messageId, channel_id: item.channelId },
+        { id: item.messageId, channel_id: item.messageChannelId ?? item.channelId },
         item.obligation,
         { outcome: 'undelivered', reason: 'the prompt was aborted before it ran', sessionId: st.sessionId ?? null },
       )
@@ -2078,9 +2210,21 @@ export class Bridge {
     }
     await this.jobs.sync(this.desiredJobs())
     await this.jobs.reconcile()
+    // The run is registered now: stop requests that came in before (at the
+    // hello, or while the bridge was down) can be matched to it.
+    // Not awaited: a stop waits for the pane, and the poll must go on meanwhile.
+    if (!this.stopReadsReady || this.stopReadPending) {
+      this.stopReadsReady = true
+      this.stopReadPending = false
+      this.readStopRequests()
+    }
   }
 
   readStopRequests() {
+    if (!this.stopReadsReady) {
+      this.stopReadPending = true
+      return Promise.resolve()
+    }
     return this.jobs.readCancellations((rec) => this.stopJobRun(rec), (rec) => { if (rec.ctx) rec.ctx.jobHold = false }).catch((e) => this.log(`stop request error: ${e.message}`))
   }
 
@@ -2090,12 +2234,12 @@ export class Bridge {
   async stopJobRun(rec) {
     const st = rec.ctx
     if (!st) return { ok: false, error: 'This run is not active in the bridge' }
-    // /abort clears the run's state at once; if the pane does not stop, the run
-    // is still going and its card must say so, not be closed.
+    // The run's state is reset at once; if the pane does not stop, the run is
+    // still going: its card must say so, not be closed, and its queue stays.
     const before = { turn: st.turn, currentChannelId: st.currentChannelId, awaiting: st.awaiting, jobRun: st.jobRun, runGen: st.runGen }
     st.jobHold = true
     try {
-      await this.abortConversation(st, rec.thread)
+      await this.stopRun(st, rec.thread)
     } catch (e) {
       return { ok: false, error: e.message }
     }
@@ -2108,7 +2252,11 @@ export class Bridge {
         panes = null
       }
       const pane = panes ? findFirstmatePane(panes, st.home.path) : null
-      if (pane && pane.agent_status !== 'working') return { ok: true }
+      if (pane && pane.agent_status !== 'working') {
+        // The run is over: now, like /abort, what waited behind it goes.
+        await this.dropWaiting(st, rec.thread)
+        return { ok: true }
+      }
       if (Date.now() >= until) break
       await new Promise((r) => setTimeout(r, STOP_POLL_MS))
     }
@@ -2159,11 +2307,12 @@ export class Bridge {
   }
 
   recordItemLeft(st, channelId, item, outcome) {
-    this.recordLeft(st, channelId, { id: item.id, ...(item.messageId && { messageId: item.messageId }), outcome })
+    // A command's message is the bot's own echo: the hub has no message of the person to mark.
+    this.recordLeft(st, channelId, { id: item.id, ...(item.messageId && !item.command && { messageId: item.messageId }), outcome })
     for (const part of item.parts ?? []) {
       this.recordLeft(st, channelId, {
         id: part.id,
-        ...(part.messageId && { messageId: part.messageId }),
+        ...(part.messageId && !part.command && { messageId: part.messageId }),
         outcome,
         ...(outcome === 'delivered' && { mergedInto: item.id }),
       })
@@ -2201,7 +2350,7 @@ export class Bridge {
     for (const st of this.homes.values()) {
       const qs = this.qs(st)
       for (const [channelId, q] of st.queues) {
-        if (!q.length && !qs.reported.has(channelId)) continue
+        if (!q.length && !qs.reported.has(channelId) && !qs.left.get(channelId)?.length) continue
         const until = qs.sleepUntil.get(channelId)
         const renew = this.queueSleepReason(st, q) && until && until - Date.now() < 15_000
         if (renew || qs.sig.get(channelId) !== this.queueSignature(st, channelId, q)) qs.dirty.add(channelId)
@@ -2224,7 +2373,10 @@ export class Bridge {
   async reportQueueOf(st, channelId) {
     const qs = this.qs(st)
     const q = this.queueOf(st, channelId)
-    const left = qs.left.get(channelId) ?? []
+    // A copy: an outcome recorded while the report is on its way must not be
+    // counted as sent (the list it came from is the one recordLeft goes on filling).
+    const left = [...(qs.left.get(channelId) ?? [])]
+    const sentItems = q.length
     qs.dirty.delete(channelId)
     // Nothing to say: no list, no outcome, nothing reported before, no setting.
     if (!q.length && !left.length && !qs.reported.has(channelId) && !st.mergeAuto.has(channelId)) return
@@ -2238,7 +2390,7 @@ export class Bridge {
         // Not a thread of this machine, or a list the hub will not take: asking
         // again changes nothing until the list changes.
         this.logOnce(`queue-${channelId}`, `the hub did not take the queue of ${channelId} (${e.message})`)
-        qs.left.delete(channelId)
+        this.forgetLeft(qs, channelId, left)
         qs.sig.set(channelId, sig)
         return
       }
@@ -2248,18 +2400,25 @@ export class Bridge {
       return
     }
     qs.retryAt.delete(channelId)
-    const rest = (qs.left.get(channelId) ?? []).slice(left.length)
-    if (rest.length) qs.left.set(channelId, rest)
-    else qs.left.delete(channelId)
+    this.forgetLeft(qs, channelId, left)
     qs.sig.set(channelId, sig)
     if (sleep) qs.sleepUntil.set(channelId, sleep.until)
     else qs.sleepUntil.delete(channelId)
-    if (q.length) qs.reported.add(channelId)
+    // What the hub holds is the list as sent; a change since is a later report.
+    if (sentItems) qs.reported.add(channelId)
     else qs.reported.delete(channelId)
   }
 
+  // The outcomes the hub has now are forgotten; those recorded since stay.
+  forgetLeft(qs, channelId, sent) {
+    const rest = (qs.left.get(channelId) ?? []).filter((entry) => !sent.includes(entry))
+    if (rest.length) qs.left.set(channelId, rest)
+    else qs.left.delete(channelId)
+  }
+
   // At connect, every thread that has a list: the hub forgets what it was told
-  // before, so a queue a restart lost leaves the app too.
+  // before, so a queue a restart lost leaves the app too. An outcome that has
+  // not reached the hub yet goes with it, also for a thread with no list left.
   async sweepQueues() {
     this.queueChain = (this.queueChain ?? Promise.resolve()).catch(() => {}).then(async () => {
       const entries = []
@@ -2268,12 +2427,14 @@ export class Bridge {
         qs.sig.clear()
         qs.reported.clear()
         qs.dirty.clear()
-        qs.left.clear()
         qs.sleepUntil.clear()
-        for (const [channelId, q] of st.queues) {
-          if (!q.length && !st.mergeAuto.has(channelId)) continue
+        const threads = new Set([...st.queues.keys(), ...qs.left.keys()])
+        for (const channelId of threads) {
+          const q = st.queues.get(channelId) ?? []
+          const left = [...(qs.left.get(channelId) ?? [])]
+          if (!q.length && !left.length && !st.mergeAuto.has(channelId)) continue
           const sleep = this.queueSleepOf(st, channelId, q)
-          entries.push({ st, channelId, q, sleep, report: queueReport({ seq: this.nextQueueSeq(), items: q, left: [], sleep, mergeAuto: st.mergeAuto.get(channelId) }) })
+          entries.push({ st, channelId, q, left, sleep, report: queueReport({ seq: this.nextQueueSeq(), items: q, left, sleep, mergeAuto: st.mergeAuto.get(channelId) }) })
         }
       }
       const res = await this.hub.sweepQueues(entries.map((e) => ({ thread: e.channelId, ...e.report })))
@@ -2281,6 +2442,7 @@ export class Bridge {
       for (const r of res?.refused ?? []) this.logOnce(`queue-${r.thread}`, `the hub did not take the queue of ${r.thread} (${r.message})`)
       for (const e of entries) {
         const qs = this.qs(e.st)
+        this.forgetLeft(qs, e.channelId, e.left)
         qs.sig.set(e.channelId, this.queueSignature(e.st, e.channelId, e.q))
         if (refused.has(e.channelId)) continue
         if (e.q.length) qs.reported.add(e.channelId)
@@ -2364,7 +2526,8 @@ export class Bridge {
     if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
     this.describeThread(thread.id, this.roleLineOf(st, info), { fresh: true })
     await this.post(st, thread.id, `${asSubtext(`Reusing context from <#${channelId}>`)}\n-# » **${username}:** ${text}`)
-    const d = await this.deliver(st, forkInfo, thread.id, text, files, messageId, obligation)
+    // The message stays in the thread it was sent in; only its prompt runs in the fork.
+    const d = await this.deliver(st, forkInfo, thread.id, text, files, messageId, obligation, channelId)
     return { threadId: thread.id, d }
   }
 

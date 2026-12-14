@@ -22,7 +22,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-lab-down-'))
 const hub = await startThrowawayHub()
 let bridge
 try {
-  const bot = hub.mintBot('vocorum-bridge')
+  const bot = await hub.mintBot('vocorum-bridge')
   const home = makeHome(root)
   const logs = []
   const cfg = {

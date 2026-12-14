@@ -226,6 +226,42 @@ test('an outbox entry made before hello retries without a nonce', async () => {
   assert.deepEqual(options.map((o) => o.nonce), [null, null])
 })
 
+test('a reply held in the outbox keeps its reply link, and survives a long hub outage', async () => {
+  const bridge = makeBridge()
+  const sent = []
+  let up = false
+  bridge.hub = {
+    sendMessage: async (_channel, _content, opts) => {
+      sent.push(opts)
+      if (!up) throw new Error('fetch failed')
+      return { id: 'm1' }
+    },
+  }
+  bridge.broker = async () => '123'
+  await bridge.post({}, '123', 'Queued at position 1', { replyTo: '555' })
+  assert.equal(sent[0].replyTo, '555')
+  // Several minutes of polls with the hub away: nothing is dropped for being slow.
+  for (let i = 0; i < 150; i++) await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 1, 'still held')
+  up = true
+  await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 0)
+  assert.equal(sent.at(-1).replyTo, '555', 'the reply link survived the retry')
+
+  // A hub that refuses the post for good (a message it will not take) is not asked for ever.
+  let refused = 0
+  bridge.hub.sendMessage = async () => {
+    refused += 1
+    const e = new Error('400 bad request')
+    e.status = 400
+    throw e
+  }
+  bridge.outbox.push({ channelId: '123', content: 'no', nonce: null, flags: 4, attempts: 0, at: Date.now() })
+  for (let i = 0; i < 150; i++) await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 0)
+  assert.ok(refused <= 101)
+})
+
 test('homes[].machine maps a home to the hub machine, defaulting to the category name', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-machine-'))
   const home = path.join(root, 'home')
@@ -529,23 +565,112 @@ test('aborting a held prompt answers its obligation undelivered', async () => {
   assert.match(acks[0].body.reason, /aborted/)
 })
 
-test('a newer revision also withdraws the queued copy of the same message', async () => {
+test('a newer revision leaves the queued copy of the same message where it is, and is answered with the saved outcome', async () => {
   const bridge = makeBridge()
   const edits = []
+  const acks = []
   bridge.ownerId = '999'
   bridge.herdr = herdrStub()
   bridge.hub = {
     typing: async () => {},
     editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
-    ackDelivery: async (key) => ({ id: key }),
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
   }
   const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
   st.queues.set('222', [{ id: 'q1', text: 'first', messageId: '111', files: [], ackId: 'ack-1' }])
   bridge.homes.set('h', st)
-  bridge.deliveryReceipts.set('ob-1', { messageId: '111', threadId: '222', revision: 1, outcome: 'accepted', acked: true })
+  bridge.deliveryReceipts.set('ob-1', { messageId: '111', threadId: '222', sessionId: 'sess-1', revision: 1, outcome: 'accepted', acked: true })
   await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'second', obligation: { id: 'ob-1', revision: 2 } })
-  assert.equal(st.queues.get('222').length, 0)
-  assert.deepEqual(edits.map((e) => e.id), ['ack-1'])
+  assert.deepEqual(st.queues.get('222').map((i) => i.id), ['q1'])
+  assert.deepEqual(edits, [])
+  assert.equal(bridge.herdr.prompts.length, 0)
+  assert.deepEqual(acks.map((a) => [a.body.revision, a.body.outcome]), [[2, 'accepted']])
+})
+
+test('an obligation copy of a message already queued keeps the queue order and its ack, and is answered accepted', async () => {
+  const bridge = makeBridge()
+  const edits = []
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
+  st.queues.set('222', [
+    { id: 'qa', text: 'a', messageId: '110', files: [], ackId: 'ack-a' },
+    { id: 'qm', text: 'm', messageId: '111', files: [], ackId: 'ack-m' },
+    { id: 'qb', text: 'b', messageId: '112', files: [], ackId: 'ack-b' },
+  ])
+  bridge.homes.set('h', st)
+  // The plain gateway take of the message queued it and was answered accepted.
+  bridge.markSeen('111')
+  bridge.plainTakes.set('111', Promise.resolve({ outcome: 'accepted', sessionId: 'sess-1' }))
+  await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'm', obligation: { id: 'ob-1', revision: 0 } })
+  assert.deepEqual(st.queues.get('222').map((i) => i.id), ['qa', 'qm', 'qb'])
+  assert.deepEqual(edits, [])
+  assert.deepEqual(acks.map((a) => [a.body.messageId, a.body.revision, a.body.outcome]), [['111', 0, 'accepted']])
+})
+
+test('after a restart, an obligation copy of a message still in the persisted queue does not queue it again', async () => {
+  const bridge = makeBridge()
+  const edits = []
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    sendMessage: async () => ({ id: 'new-ack' }),
+    reportQueue: async () => {},
+    editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
+  st.queues.set('222', [
+    { id: 'qa', text: 'a', messageId: '110', files: [], ackId: 'ack-a' },
+    { id: 'qm', text: 'm', messageId: '111', files: [], ackId: 'ack-m' },
+  ])
+  bridge.homes.set('h', st)
+  assert.equal(bridge.seen.has('111'), false)
+  assert.equal(bridge.plainTakes.has('111'), false)
+  await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'm', obligation: { id: 'ob-1', revision: 0 } })
+  assert.deepEqual(st.queues.get('222').map((i) => i.id), ['qa', 'qm'])
+  assert.deepEqual(edits, [])
+  assert.equal(bridge.herdr.prompts.length, 0)
+  assert.deepEqual(acks.map((a) => [a.body.messageId, a.body.revision, a.body.outcome]), [['111', 0, 'accepted']])
+})
+
+test('an obligation copy that arrives while the first plain take ends in a retry is not answered', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  let release
+  const gate = new Promise((r) => {
+    release = r
+  })
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    getChannel: async () => {
+      await gate
+      throw new Error('temporary failure')
+    },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  bridge.homes.set('h', homeState({ channels: new Map() }))
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello' }
+  const first = bridge.onMessage(m)
+  await new Promise((r) => setImmediate(r))
+  const second = bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 1 } })
+  await new Promise((r) => setImmediate(r))
+  release()
+  await Promise.all([first, second])
+  assert.equal(acks.length, 0, 'a retry is no answer: the hub gives the message again')
+  assert.equal(bridge.deliveryReceipts.size, 0)
+  assert.equal(bridge.herdr.prompts.length, 0)
+  assert.equal(bridge.seen.has('111'), false)
 })
 
 test('a second copy of a message answers nothing while the first take runs', async () => {
@@ -608,4 +733,83 @@ test('a message for a channel that cannot be resolved yet is retried, not answer
   await bridge.onMessage(m)
   assert.equal(acks.length, 1)
   assert.equal(acks[0].body.outcome, 'accepted')
+})
+
+test('a newer revision of a message that was already typed is answered, not typed again', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, editMessage: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState())
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello' }
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 1 } })
+  assert.equal(bridge.herdr.prompts.length, 1)
+  // A fenced reassignment back to this machine: same id, revision + 1.
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 2 } })
+  assert.equal(bridge.herdr.prompts.length, 1, 'the prompt is typed once')
+  assert.deepEqual(acks.map((a) => [a.body.revision, a.body.outcome]), [[1, 'accepted'], [2, 'accepted']])
+  // Another message, a later revision that skips one.
+  const st = homeState({ queues: new Map() })
+  bridge.homes.set('h', st)
+  await bridge.onMessage({ ...m, id: '112', obligation: { id: 'ob-2', revision: 1 } })
+  const typed = bridge.herdr.prompts.length
+  await bridge.onMessage({ ...m, id: '112', obligation: { id: 'ob-2', revision: 3 } })
+  assert.equal(bridge.herdr.prompts.length, typed)
+  assert.deepEqual(acks.at(-1).body, { messageId: '112', threadId: '222', sessionId: 'sess-1', revision: 3, outcome: 'accepted' })
+})
+
+test('a message taken with no obligation and later given with one is answered with how it went', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, post: async () => {}, sendMessage: async () => ({ id: 'e1' }), ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState())
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello' }
+  await bridge.onMessage(m)
+  assert.equal(bridge.herdr.prompts.length, 1)
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 1 } })
+  assert.equal(bridge.herdr.prompts.length, 1, 'typed once')
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'accepted')
+
+  // A plain take that was refused stays refused when the obligation arrives.
+  bridge.herdr.agentRead = async () => screen({ draft: 'half a thought' })
+  const n = { ...m, id: '113' }
+  await bridge.onMessage(n)
+  assert.equal(bridge.herdr.prompts.length, 1)
+  await bridge.onMessage({ ...n, obligation: { id: 'ob-2', revision: 1 } })
+  assert.equal(acks.at(-1).body.outcome, 'undelivered')
+  assert.match(acks.at(-1).body.reason, /unsent text/)
+})
+
+test('the `. queue` suffix is not typed or used in a thread name, however the message was queued', async () => {
+  const bridge = makeBridge()
+  bridge.ownerId = '999'
+  bridge.metaState = 'no'
+  bridge.herdr = herdrStub()
+  const names = []
+  bridge.hub = {
+    typing: async () => {},
+    sendMessage: async () => ({ id: 'p1' }),
+    reportQueue: async () => {},
+    createThreadFromMessage: async (_channel, _id, name) => {
+      names.push(name)
+      return { id: '333', name }
+    },
+    addThreadMember: async () => {},
+  }
+  bridge.broker = async (_st, id) => id
+  const st = homeState({ channels: new Map([['222', { name: 'project', kind: 'project', thread: 'a thread', parentId: '111' }], ['111', { name: 'project', kind: 'project' }]]), turn: { channelId: '222' }, currentChannelId: '222' })
+  bridge.homes.set('h', st)
+  // The app's own Queue choice, in a thread that is running: the text is the person's, without the suffix.
+  await bridge.onMessage({ id: '10', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'do it. queue', delivery: 'queue' })
+  assert.equal(st.queues.get('222')[0].text, 'do it')
+  // A channel message that ends the same way opens a thread named, and typed, without it.
+  st.turn = null
+  st.currentChannelId = null
+  await bridge.onMessage({ id: '11', channel_id: '111', author: { id: '999', bot: false }, type: 0, content: 'channel task. queue' })
+  assert.deepEqual(names, ['channel task'])
+  assert.match(bridge.herdr.prompts.at(-1).text, /\nchannel task$/)
 })
