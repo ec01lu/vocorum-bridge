@@ -251,13 +251,14 @@ export function answerTurn({ task, data }) {
   const done = answers.filter((a) => a.state === 'answered' && typeof a.answer === 'string')
   const skipped = answers.filter((a) => a.state === 'skipped')
   const open = answers.filter((a) => a.state === 'open')
+  // One space between the parts, and a full stop unless the words already end in one.
+  const sentence = (text) => (/[.!?]$/.test(text) ? text : `${text}.`)
   let line
   if (answers.length === 1 && answers[0].id === 'call') {
-    line = `About ${task}: ${done[0]?.answer ?? 'skipped'}`
+    line = `About ${task}: ${sentence(String(done[0]?.answer ?? 'skipped'))}`
   } else {
     const parts = [...done.map((a) => `${labelOf(a)} ${optionWord(a.answer)}`), ...skipped.map((a) => `${labelOf(a)} skipped`)]
-    line = `About ${task}: ${parts.join(', ')}${parts.length ? '.' : ''}`
-    if (open.length) line += ` Left open: ${open.map(labelOf).join(', ')}.`
+    line = [`About ${task}:`, parts.length ? sentence(parts.join(', ')) : '', open.length ? `Left open: ${open.map(labelOf).join(', ')}.` : ''].filter(Boolean).join(' ')
   }
   const json = JSON.stringify({ answers })
   return json.length <= 6000 ? `${line}\n\nWorkspace status: answers ${json}` : line

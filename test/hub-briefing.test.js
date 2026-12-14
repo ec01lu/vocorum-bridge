@@ -151,7 +151,7 @@ test('a call with no Decisions table is one written answer, and the next call is
   }
   await env.owner.req('POST', `/client/threads/${run.thread.id}/workspace/status/actions`, { v: item.v, name: 'briefing', data })
   await waitFor(() => env.fake.prompts.length > before, { what: 'the written answer' })
-  assert.match(env.fake.prompts.at(-1).text, /About plain-call: ship the beta branch\n\nWorkspace status: answers/)
+  assert.match(env.fake.prompts.at(-1).text, /About plain-call: ship the beta branch\.\n\nWorkspace status: answers/)
 })
 
 test('a call nobody answered is closed when it clears', async (t) => {
@@ -459,4 +459,20 @@ test('a report as large as crew chat reads is read, and two rows with one id mak
   assert.deepEqual(briefing.sections[0].items.map((i) => i.title), ['D1 · One?', 'D1 · Two?'])
   const answers = briefing.sections[0].items.map((i, n) => ({ id: i.id, title: i.title, state: 'answered', answer: ['a', 'd'][n] }))
   assert.equal(answerTurn({ task: 'big', data: { answers } }).split('\n')[0], 'About big: D1 a, D1 d.')
+})
+
+test('the answer line reads as crew chat\'s does: one space, one full stop, none doubled', () => {
+  const line = (answers) => answerTurn({ task: 't', data: { answers } }).split('\n')[0]
+  const a = (id, state, answer = null) => ({ id, state, answer })
+  // Nothing answered yet: no gap before what is left open.
+  assert.equal(line([a('D1', 'open')]), 'About t: Left open: D1.')
+  assert.equal(line([a('D1', 'open'), a('D2', 'open')]), 'About t: Left open: D1, D2.')
+  // A written answer, skipped or given, ends in a full stop like crew chat's line.
+  assert.equal(line([a('call', 'skipped')]), 'About t: skipped.')
+  assert.equal(line([a('call', 'answered', 'ship the beta branch')]), 'About t: ship the beta branch.')
+  assert.equal(line([a('call', 'answered', 'ship it!')]), 'About t: ship it!')
+  // An option that ends in punctuation is not given a second mark.
+  assert.equal(line([a('D1', 'answered', 'Keep it?')]), 'About t: D1 keep it?')
+  assert.equal(line([a('D1', 'answered', 'Yes'), a('D2', 'answered', 'No.')]), 'About t: D1 yes, D2 no.')
+  assert.equal(line([a('D1', 'answered', 'Yes'), a('D2', 'open')]), 'About t: D1 yes. Left open: D2.')
 })
