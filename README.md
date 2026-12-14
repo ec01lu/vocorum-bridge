@@ -41,14 +41,14 @@ bin/start.sh                                     # or bin/launch.sh for the app 
 | Delivered messages | A hub that asks (`delivery-v1`) gets one answer per person message: `accepted` when firstmate has it (typed or queued), `undelivered` with a one-line reason when it does not (read-only channel, unsent draft in the pane, no permission, an aborted prompt, a thread that no longer exists). A prompt merely held for its turn is answered only once it is typed, so a restart that loses it leaves the obligation unanswered instead of claiming it was accepted. The receipt is saved before it is sent, so a restart answers again instead of running the message twice, and a lost answer is retried |
 | Waiting on the owner | A blocked firstmate pane, or a fresh `blocked`/`needs-decision` status line, posts Kimaki's `-# **Question:** … <@owner>` line so Overview shows waiting instead of busy |
 | Bursts and restarts | Several conversations at once are answered one at a time, each in its own thread. The session read position and the queue are saved, so an answer or a queued prompt written while the bridge was down still arrives |
-| Queue | A message ending in `. queue` (or `. q`) waits while a run is open: `-# Queued at position N…`, edited to `-# Queued` and answered with `-# Queued message sent` when it starts. On an idle thread it runs at once, like Kimaki |
+| Queue | A message ending in `. queue` (or `. q`) waits while a run is open: `-# Queued at position N…`, edited to `-# Queued` and answered with `-# Queued message sent` when it starts. On an idle thread it runs at once, like Kimaki. A hub that offers `delivery` also draws this queue and sends the app's Queue and Fork choices, see [Talking to a newer hub](#talking-to-a-newer-hub); the suffix keeps working beside it |
 | Commands | `/abort`, `/queue`, `/clear-queue`, `/btw`, `/context-usage`, `/session-id`, `/verbosity`, guild-registered. `/abort` is what makes the app's "Stop the run" button appear |
 | Attachments | Downloaded into the bridge state dir and handed to firstmate as local file paths (`Files: /…`), like Kimaki's `<dataDir>/attachments/<messageId>/` |
 | Workers | One read-only thread per worker under its project channel with `⚙` status lines, plus Kimaki-shaped `┣ name **kind**` start and `name finished: kind` lines in the conversation it works for; a message in a worker thread is not sent to the worker |
 | Preferences, skills, memories | Shown read-only in `#knowledge` (captain.md, learnings.md, the home's and the user's skill names and descriptions), refreshed when the files change; never copied into a second store |
 | Who may drive it | The same rule as Kimaki: guild owner, Administrator, Manage Server or a role named `kimaki`; a role named `no-kimaki` always denies, and other bots need the `kimaki` role. Bot messages and `#knowledge` are never delivered |
 
-The bot does not implement the hub's Kimaki-only extras (live reasoning, queue reports, machine mirror): the reference Kimaki 1.10.0 does not either, so adding them would be drift.
+The bot does not implement the hub's live reasoning or machine mirror: the reference Kimaki 1.10.0 has no Pi event stream behind them either, so adding them would be drift.
 
 ### Talking to a newer hub
 
@@ -59,6 +59,14 @@ When the hub offers `send-once`, every message the bridge posts carries a `nonce
 When the hub offers `delivery-v1`, a person's message that arrives with an `obligation` is answered through `POST /hub/delivery/{id}/ack` with the outcome above. The bridge keeps the last 500 receipts in its state file.
 
 When it offers `activity-v1`, the hello answer carries an `activityEpoch` and the bridge renews its activity set through `PUT /hub/activity` every 10 s until the connection closes. A refused epoch (409) is answered with a fresh hello, not a loop of rejected reports.
+
+When it offers `delivery`, the bridge reports its queue to the hub and the app offers Queue and Fork on a running thread. The hub runs nothing: the bridge keeps holding the queue and says what it is.
+
+- **The list.** `PUT /hub/queues/{thread}` carries the whole list on every change, under a seq taken from a millisecond clock that never repeats, so a restart cannot go backwards. Each item names its Discord message (the hub reads the author and text from it) or, for a `/queue` command, says who and what. At connect, after hello, one `PUT /hub/queues` says every list again, so a queue a restart lost leaves the app too.
+- **How each item left.** `delivered`, `removed` (a button, `/clear-queue`, `/abort`, a deleted or edited message) or `dropped`, each with the message it belongs to, so the app shows "Delivered" or "Removed" on the message. A queued message that arrived on an idle thread runs at once and is reported delivered.
+- **Sleep.** While the firstmate pane is not reachable the list cannot move; it is reported as asleep for a minute at a time with the reason, and wakes when the pane is back.
+- **Queue and Fork.** A message sent as queue waits behind the running turn with Kimaki's acks. A message sent as fork opens a thread of its own under the same channel (`Reusing context from <#thread>`), and its prompt waits for its turn like any prompt of another conversation; it never interrupts the running one, and the hub is told the new thread. Without a choice the old rule holds: a plain message steers, `. queue` waits.
+- **The list's buttons.** `queue:remove`, `queue:first`, `queue:retry` and `queue:merge` (`all`, `auto-on`, `auto-off`) arrive as component interactions and are answered with a deferred update, with `outcome` `started` or `gone` when the item had already left. A queued prompt that could not be typed (an unsent draft in the pane) is no longer lost: it stays in the list as undelivered until Retry or Remove. Merge folds the waiting messages into one item that keeps each message as a part; auto-merge does the same to each new message.
 
 ### Where it cannot match, and says so
 

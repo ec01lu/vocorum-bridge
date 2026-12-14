@@ -39,7 +39,21 @@ import {
   piToolCall,
   splitText,
 } from './render.js'
-import { QUEUED_ACK, QUEUED_SENT, REMOVED_FROM_QUEUE, formatCleared, formatEcho, queueAck, stripQueueSuffix, threadNameFor } from './queue.js'
+import {
+  MERGED_ACK,
+  QUEUED_ACK,
+  QUEUED_SENT,
+  REMOVED_FROM_QUEUE,
+  formatCleared,
+  formatEcho,
+  mergedOf,
+  newItemId,
+  partOf,
+  queueAck,
+  queueReport,
+  stripQueueSuffix,
+  threadNameFor,
+} from './queue.js'
 import { COMMANDS, handleInteraction } from './commands.js'
 import { contextLimitOf } from './models.js'
 
@@ -47,7 +61,7 @@ const HERDR_RETRY_MS = 5_000
 // What the bridge implements of the hub's bot protocol. Only what is here is
 // announced; the hub answers with the ones it knows, so an older hub simply
 // answers fewer (or has no /hub/hello at all) and the bridge keeps working.
-const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1']
+const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -70,6 +84,12 @@ const ACK_ATTEMPTS_MAX = 20
 // fresh hello when the hub says the epoch is gone.
 const ACTIVITY_REPORT_MS = 10_000
 const ACTIVITY_RENEW_MS = 5_000
+// The queue the hub shows (delivery): a report that failed is tried again on
+// this cadence, and a sleep (the firstmate pane is away) is announced for this
+// long and renewed while it lasts.
+const QUEUE_RETRY_MS = 10_000
+const QUEUE_SLEEP_MS = 60_000
+const QUEUE_RECENT_MAX = 100
 
 // Anything a hub's markdown could mistake for structure is removed from a
 // thread name before it goes into a prompt, so a thread cannot inject a second
@@ -191,6 +211,7 @@ export class Bridge {
         // replays nothing, the bridge has only this file.
         queues: Object.fromEntries([...st.queues].filter(([, q]) => q.length).map(([id, q]) => [id, q])),
         verbosity: Object.fromEntries(st.verbosity),
+        mergeAuto: Object.fromEntries(st.mergeAuto ?? []),
         bannered: [...st.bannered],
         session: st.sessionPath ? { path: st.sessionPath, offset: st.reader?.offset ?? 0, ino: st.reader?.ino ?? null } : null,
         // The conversation a run belongs to, so a resumed reader routes the
@@ -311,6 +332,9 @@ export class Bridge {
     // A message re-given at the hello may carry an answer that was never sent.
     this.flushDeliveryAcks().catch(() => {})
     if (this.hubCaps.features.has('activity-v1') && this.hubCaps.activityEpoch) this.startActivity()
+    // The hub keeps the last queue it was told; this connection says every
+    // list again, so what a restart lost is gone from the app too.
+    if (this.hubCaps.features.has('delivery')) await this.sweepQueues().catch((e) => this.logOnce('queue-sweep', `could not report the queue at connect (${e.message}); will report as it changes`))
   }
 
   // ---- activity -----------------------------------------------------------
@@ -533,6 +557,8 @@ export class Bridge {
         queues: new Map(Object.entries(saved.queues ?? {}).filter(([, q]) => Array.isArray(q) && q.length)),
         typingAt: new Map(),
         verbosity: new Map(Object.entries(saved.verbosity ?? {})),
+        // Threads whose queued messages merge into one by themselves.
+        mergeAuto: new Map(Object.entries(saved.mergeAuto ?? {}).filter(([, v]) => typeof v === 'boolean')),
         lastUsage: null,
         lastActivityAt: null,
         lastActivity: null,
@@ -732,6 +758,8 @@ export class Bridge {
       }
       await this.flushOutbox()
       await this.flushDeliveryAcks()
+      this.polled = true
+      await this.flushQueueReports()
     } finally {
       this.polling = false
     }
@@ -1166,13 +1194,8 @@ export class Bridge {
     if (!messageId) return
     for (const st of this.homes.values()) {
       st.pending = st.pending.filter((item) => item.messageId !== messageId)
-      for (const [channelId, q] of st.queues) {
-        const removed = q.filter((item) => item.messageId === messageId)
-        if (!removed.length) continue
-        st.queues.set(channelId, q.filter((item) => item.messageId !== messageId))
-        for (const item of removed) {
-          if (item.ackId) await this.editPost(st, channelId, item.ackId, REMOVED_FROM_QUEUE)
-        }
+      for (let hit = this.queuedItemFor(st, messageId); hit; hit = this.queuedItemFor(st, messageId)) {
+        await this.takeQueued(st, hit)
       }
     }
     this.markDirty()
@@ -1271,8 +1294,12 @@ export class Bridge {
 
     // Kimaki: in a channel every message starts a thread; `queue`/`q` there is
     // a plain prompt. In a thread the suffix decides.
+    // A hub that offers it sends the person's choice with the message: queue
+    // (wait behind the running turn) or fork (a thread of its own). Without one
+    // the Kimaki rule decides, a message ending in `queue` or `q`.
     const inThread = Boolean(info.thread)
-    const parsed = inThread ? stripQueueSuffix(raw) : { text: raw, queue: false }
+    const delivery = inThread && (m.delivery === 'queue' || m.delivery === 'fork') ? m.delivery : null
+    const parsed = delivery ? { text: raw, queue: delivery === 'queue' } : inThread ? stripQueueSuffix(raw) : { text: raw, queue: false }
     if (!parsed.text && files.length === 0) return { outcome: 'undelivered', reason: 'the message had no text' }
 
     // Check the pane before opening a thread: a refusal belongs under the
@@ -1291,12 +1318,32 @@ export class Bridge {
     const sessionId = st.sessionId ?? null
     const obligation = this.obligationOf(m)
 
+    if (delivery === 'fork') {
+      const forked = await this.forkConversation(st, conversationInfo, conversationId, {
+        text: parsed.text,
+        files,
+        messageId: m.id,
+        username: m.author?.username,
+        obligation,
+      })
+      if (!forked.threadId) return { outcome: 'undelivered', reason: forked.reason, sessionId }
+      // The hub answers the message's own state from this: the fork's thread.
+      this.recordLeft(st, conversationId, { id: `fork-${m.id}`, messageId: m.id, outcome: 'delivered', thread: forked.threadId })
+      this.queueChanged(st, conversationId)
+      if (forked.d.held) return { outcome: 'held', sessionId }
+      return forked.d.ok ? { outcome: 'accepted', sessionId } : { outcome: 'undelivered', reason: forked.d.reason, sessionId }
+    }
+
     if (parsed.queue) {
       // Kimaki only acks a prompt that waits: on an idle thread the queue item
       // runs at once, exactly like a plain prompt (queue.ts enqueueInput).
       if (!this.isBusy(st) && this.queueOf(st, conversationId).length === 0) {
         const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id, obligation)
         if (d.held) return { outcome: 'held', sessionId }
+        if (delivery && d.ok) {
+          this.recordLeft(st, conversationId, { id: `q-${m.id}`, messageId: m.id, outcome: 'delivered' })
+          this.queueChanged(st, conversationId)
+        }
         return d.ok ? { outcome: 'accepted', sessionId } : { outcome: 'undelivered', reason: d.reason, sessionId }
       }
       await this.enqueue(st, conversationId, {
@@ -1557,27 +1604,60 @@ export class Bridge {
   // "Queued message sent" reply when it starts.
   async enqueue(st, channelId, { text, messageId, files = [], ackReplyTo = null }) {
     const q = this.queueOf(st, channelId)
-    const item = { id: `${messageId ?? Date.now()}-${q.length}`, text, messageId, files, ackId: null }
+    const item = { id: newItemId(q, messageId ?? 'q'), text, messageId, files, ackId: null, at: Date.now() }
+    // A thread that merges by itself folds a new message into the one before it.
+    const joins = this.qs(st).mergeAuto.get(channelId) === true && q.length > 0 && !q.at(-1).undelivered
     q.push(item)
-    const ack = queueAck({ position: q.length })
+    const ack = queueAck({ position: joins ? q.length - 1 : q.length })
     const posted = await this.post(st, channelId, ack, { replyTo: ackReplyTo })
     item.ackId = typeof posted === 'string' ? posted : null
+    const at = q.indexOf(item)
+    if (joins && at > 0 && !q[at - 1].undelivered) {
+      const before = q[at - 1]
+      q.splice(at - 1, 2, mergedOf(before, item, before.parts ? before.id : newItemId(q, 'merged')))
+    }
     this.markDirty()
+    this.queueChanged(st, channelId)
     return item
+  }
+
+  // The prompt of a queued item, with the message it replies to.
+  queuedParts(item) {
+    return item.parts?.length ? item.parts : [item]
   }
 
   async deliverNextQueued(st, channelId) {
     const q = this.queueOf(st, channelId)
-    if (q.length === 0) return
-    if (this.isBusy(st) || this.isWaiting(st)) return
-    const item = q.shift()
+    // An item the last try could not type waits for its retry button.
+    const item = q.find((candidate) => !candidate.undelivered)
     if (!item) return
+    if (this.isBusy(st) || this.isWaiting(st)) return
+    const at = q.indexOf(item)
+    q.splice(at, 1)
     this.markDirty()
-    if (item.ackId) await this.editPost(st, channelId, item.ackId, QUEUED_ACK)
+    const parts = this.queuedParts(item)
+    const replyTo = item.messageId ?? parts[0]?.messageId ?? null
+    for (const part of parts) {
+      if (part.ackId) await this.editPost(st, channelId, part.ackId, QUEUED_ACK)
+    }
     // A prompt without a Discord message keeps its echo; otherwise the reply marks the start.
-    await this.post(st, channelId, QUEUED_SENT, { replyTo: item.messageId })
+    await this.post(st, channelId, QUEUED_SENT, { replyTo })
     const info = await this.resolveChannel(st, channelId)
-    if (info) await this.deliver(st, info, channelId, item.text, item.files, item.messageId)
+    if (!info) {
+      this.recordItemLeft(st, channelId, item, 'dropped')
+      this.queueChanged(st, channelId)
+      return
+    }
+    const d = await this.deliver(st, info, channelId, item.text, item.files, replyTo)
+    if (d.ok === false && !d.held) {
+      // Kept, not lost: the hub shows it as undelivered and a retry can send it.
+      item.undelivered = this.reasonText(d.reason)?.slice(0, 80) || 'not delivered'
+      q.splice(Math.min(at, q.length), 0, item)
+      this.markDirty()
+    } else {
+      this.recordItemLeft(st, channelId, item, 'delivered')
+    }
+    this.queueChanged(st, channelId)
   }
 
   // Held cross-thread prompts, typed one at a time as the session goes idle.
@@ -1611,6 +1691,7 @@ export class Bridge {
     for (const [channelId, q] of st.queues) {
       if (q.length === 0) continue
       if (this.isBusy(st)) return
+      if (!q.some((item) => !item.undelivered)) continue
       const info = await this.resolveChannel(st, channelId)
       if (!info) continue
       await this.deliverNextQueued(st, channelId)
@@ -1620,12 +1701,38 @@ export class Bridge {
 
   // ---- queue edits, deletes and /clear-queue ------------------------------
 
+  // The queued item that holds a Discord message, whole or as a part of a
+  // merged item.
   queuedItemFor(st, messageId) {
     for (const [channelId, q] of st.queues) {
-      const item = q.find((candidate) => candidate.messageId === messageId)
-      if (item) return { channelId, item, queue: q }
+      for (const candidate of q) {
+        if (candidate.messageId === messageId) return { channelId, item: candidate, queue: q, part: null }
+        const part = candidate.parts?.find((p) => p.messageId === messageId)
+        if (part) return { channelId, item: candidate, queue: q, part }
+      }
     }
     return null
+  }
+
+  // One message leaves a queued item: the item itself, or just its part of a
+  // merged item (the rest keeps its place).
+  async takeQueued(st, hit) {
+    const { channelId, item, queue, part } = hit
+    if (part && item.parts.length > 1) {
+      item.parts = item.parts.filter((p) => p !== part)
+      item.text = item.parts.map((p) => p.text).join('\n\n')
+      item.files = item.parts.flatMap((p) => p.files ?? [])
+      this.recordLeft(st, channelId, { id: part.id, messageId: part.messageId, outcome: 'removed' })
+      if (part.ackId) await this.editPost(st, channelId, part.ackId, REMOVED_FROM_QUEUE)
+    } else {
+      queue.splice(queue.indexOf(item), 1)
+      this.recordItemLeft(st, channelId, item, 'removed')
+      for (const p of this.queuedParts(item)) {
+        if (p.ackId) await this.editPost(st, channelId, p.ackId, REMOVED_FROM_QUEUE)
+      }
+    }
+    this.markDirty()
+    this.queueChanged(st, channelId)
   }
 
   async onMessageDelete(m) {
@@ -1633,9 +1740,7 @@ export class Bridge {
     for (const st of this.homes.values()) {
       const hit = this.queuedItemFor(st, m.id)
       if (!hit) continue
-      hit.queue.splice(hit.queue.indexOf(hit.item), 1)
-      this.markDirty()
-      if (hit.item.ackId) await this.editPost(st, hit.channelId, hit.item.ackId, REMOVED_FROM_QUEUE)
+      await this.takeQueued(st, hit)
       return
     }
   }
@@ -1648,11 +1753,11 @@ export class Bridge {
       const hit = this.queuedItemFor(st, m.id)
       if (!hit) continue
       if (!this.mayDrive(m)) return
-      hit.queue.splice(hit.queue.indexOf(hit.item), 1)
-      if (hit.item.ackId) await this.editPost(st, hit.channelId, hit.item.ackId, REMOVED_FROM_QUEUE)
+      const oldFiles = (hit.part ?? hit.item).files
+      await this.takeQueued(st, hit)
       const text = stripQueueSuffix(String(m.content ?? '')).text
       if (!text) return
-      let files = hit.item.files
+      let files = oldFiles
       try {
         files = await this.saveAttachments(m, Array.isArray(m.attachments) ? m.attachments : [])
       } catch {
@@ -1668,9 +1773,13 @@ export class Bridge {
     const targets = position ? q.slice(position - 1, position) : q.slice()
     for (const item of targets) q.splice(q.indexOf(item), 1)
     for (const item of targets) {
-      if (item.ackId) await this.editPost(st, channelId, item.ackId, REMOVED_FROM_QUEUE)
+      this.recordItemLeft(st, channelId, item, 'removed')
+      for (const part of this.queuedParts(item)) {
+        if (part.ackId) await this.editPost(st, channelId, part.ackId, REMOVED_FROM_QUEUE)
+      }
     }
     this.markDirty()
+    this.queueChanged(st, channelId)
     return { cleared: targets.map((item) => item.text) }
   }
 
@@ -1699,6 +1808,256 @@ export class Bridge {
     }
     const cleared = await this.clearQueue(st, channelId)
     return { cleared: [...held.map((p) => p.text), ...cleared.cleared] }
+  }
+
+  // ---- the queue the hub shows (delivery) -----------------------------------
+  //
+  // A hub that offers `delivery` draws this bridge's queue and sends the
+  // person's choices back: a message sent as queue or fork, and the queue's own
+  // buttons (`queue:<action>:<id>`). The bridge keeps holding the queue itself;
+  // it only says what the list is, how each item left, and when it sleeps. The
+  // `. queue` suffix keeps working beside it, and with a hub that has none of
+  // this nothing here runs.
+
+  qs(st) {
+    if (!st.mergeAuto) st.mergeAuto = new Map()
+    if (!st.qs) {
+      st.qs = { left: new Map(), sig: new Map(), reported: new Set(), dirty: new Set(), retryAt: new Map(), recent: new Map(), sleepUntil: new Map() }
+    }
+    st.qs.mergeAuto = st.mergeAuto
+    return st.qs
+  }
+
+  reportsQueue() {
+    return Boolean(this.hub && this.hubCaps.features.has('delivery'))
+  }
+
+  // A clock in milliseconds that never repeats serves every thread across
+  // restarts (the hub only needs seq to grow).
+  nextQueueSeq() {
+    this.queueSeq = Math.max(Date.now(), (this.queueSeq ?? 0) + 1)
+    return this.queueSeq
+  }
+
+  // How an item went, for the next report.
+  recordLeft(st, channelId, entry) {
+    if (!this.reportsQueue()) return
+    const qs = this.qs(st)
+    const list = qs.left.get(channelId) ?? []
+    list.push(entry)
+    if (list.length > 200) list.splice(0, list.length - 200)
+    qs.left.set(channelId, list)
+    qs.recent.set(entry.id, entry.outcome)
+    if (qs.recent.size > QUEUE_RECENT_MAX) qs.recent.delete(qs.recent.keys().next().value)
+  }
+
+  recordItemLeft(st, channelId, item, outcome) {
+    this.recordLeft(st, channelId, { id: item.id, ...(item.messageId && { messageId: item.messageId }), outcome })
+    for (const part of item.parts ?? []) {
+      this.recordLeft(st, channelId, {
+        id: part.id,
+        ...(part.messageId && { messageId: part.messageId }),
+        outcome,
+        ...(outcome === 'delivered' && { mergedInto: item.id }),
+      })
+    }
+  }
+
+  queueChanged(st, channelId) {
+    if (!this.reportsQueue()) return
+    this.qs(st).dirty.add(channelId)
+    this.flushQueueReports().catch(() => {})
+  }
+
+  // While the firstmate pane is away the queue cannot move: the hub shows the
+  // wait as a sleep (until a time, with a reason) instead of a stuck list.
+  queueSleepReason(st, q) {
+    if (!q.length || !this.polled) return null
+    return !this.herdr || !st.firstmatePane ? 'firstmate is not running in herdr right now' : null
+  }
+
+  queueSignature(st, channelId, q) {
+    return JSON.stringify([
+      q.map((item) => [item.id, item.undelivered ?? null, (item.parts ?? []).map((p) => p.id)]),
+      this.queueSleepReason(st, q),
+      st.mergeAuto.get(channelId) ?? null,
+    ])
+  }
+
+  flushQueueReports() {
+    if (!this.reportsQueue()) return Promise.resolve()
+    this.queueChain = (this.queueChain ?? Promise.resolve()).catch(() => {}).then(() => this.sendQueueReports())
+    return this.queueChain
+  }
+
+  async sendQueueReports() {
+    for (const st of this.homes.values()) {
+      const qs = this.qs(st)
+      for (const [channelId, q] of st.queues) {
+        if (!q.length && !qs.reported.has(channelId)) continue
+        const until = qs.sleepUntil.get(channelId)
+        const renew = this.queueSleepReason(st, q) && until && until - Date.now() < 15_000
+        if (renew || qs.sig.get(channelId) !== this.queueSignature(st, channelId, q)) qs.dirty.add(channelId)
+      }
+      for (const channelId of [...qs.dirty]) {
+        if ((qs.retryAt.get(channelId) ?? 0) > Date.now()) continue
+        await this.reportQueueOf(st, channelId)
+      }
+    }
+  }
+
+  queueSleepOf(st, channelId, q) {
+    const reason = this.queueSleepReason(st, q)
+    if (!reason) return null
+    const qs = this.qs(st)
+    const prior = qs.sleepUntil.get(channelId)
+    return { until: prior && prior - Date.now() > 15_000 ? prior : Date.now() + QUEUE_SLEEP_MS, reason }
+  }
+
+  async reportQueueOf(st, channelId) {
+    const qs = this.qs(st)
+    const q = this.queueOf(st, channelId)
+    const left = qs.left.get(channelId) ?? []
+    qs.dirty.delete(channelId)
+    // Nothing to say: no list, no outcome, nothing reported before, no setting.
+    if (!q.length && !left.length && !qs.reported.has(channelId) && !st.mergeAuto.has(channelId)) return
+    const sleep = this.queueSleepOf(st, channelId, q)
+    const sig = this.queueSignature(st, channelId, q)
+    const body = queueReport({ seq: this.nextQueueSeq(), items: q, left, sleep, mergeAuto: st.mergeAuto.get(channelId) })
+    try {
+      await this.hub.reportQueue(channelId, body)
+    } catch (e) {
+      if (e.status === 404 || e.status === 403 || e.status === 400) {
+        // Not a thread of this machine, or a list the hub will not take: asking
+        // again changes nothing until the list changes.
+        this.logOnce(`queue-${channelId}`, `the hub did not take the queue of ${channelId} (${e.message})`)
+        qs.left.delete(channelId)
+        qs.sig.set(channelId, sig)
+        return
+      }
+      qs.dirty.add(channelId)
+      qs.retryAt.set(channelId, Date.now() + (e.status === 409 ? 1_000 : QUEUE_RETRY_MS))
+      this.logOnce(`queue-${channelId}`, `could not report the queue of ${channelId} (${e.message}); will retry`)
+      return
+    }
+    qs.retryAt.delete(channelId)
+    const rest = (qs.left.get(channelId) ?? []).slice(left.length)
+    if (rest.length) qs.left.set(channelId, rest)
+    else qs.left.delete(channelId)
+    qs.sig.set(channelId, sig)
+    if (sleep) qs.sleepUntil.set(channelId, sleep.until)
+    else qs.sleepUntil.delete(channelId)
+    if (q.length) qs.reported.add(channelId)
+    else qs.reported.delete(channelId)
+  }
+
+  // At connect, every thread that has a list: the hub forgets what it was told
+  // before, so a queue a restart lost leaves the app too.
+  async sweepQueues() {
+    this.queueChain = (this.queueChain ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const entries = []
+      for (const st of this.homes.values()) {
+        const qs = this.qs(st)
+        qs.sig.clear()
+        qs.reported.clear()
+        qs.dirty.clear()
+        qs.left.clear()
+        qs.sleepUntil.clear()
+        for (const [channelId, q] of st.queues) {
+          if (!q.length && !st.mergeAuto.has(channelId)) continue
+          const sleep = this.queueSleepOf(st, channelId, q)
+          entries.push({ st, channelId, q, sleep, report: queueReport({ seq: this.nextQueueSeq(), items: q, left: [], sleep, mergeAuto: st.mergeAuto.get(channelId) }) })
+        }
+      }
+      const res = await this.hub.sweepQueues(entries.map((e) => ({ thread: e.channelId, ...e.report })))
+      const refused = new Set((res?.refused ?? []).map((r) => String(r.thread)))
+      for (const r of res?.refused ?? []) this.logOnce(`queue-${r.thread}`, `the hub did not take the queue of ${r.thread} (${r.message})`)
+      for (const e of entries) {
+        const qs = this.qs(e.st)
+        qs.sig.set(e.channelId, this.queueSignature(e.st, e.channelId, e.q))
+        if (refused.has(e.channelId)) continue
+        if (e.q.length) qs.reported.add(e.channelId)
+        if (e.sleep) qs.sleepUntil.set(e.channelId, e.sleep.until)
+      }
+    })
+    return this.queueChain
+  }
+
+  // A button the hub clicked for a person on the list: queue:<action>:<item>.
+  // The answer is a deferred update; `outcome` says when nothing was done.
+  async queueAction(interaction) {
+    const [, action, ...rest] = String(interaction.data?.custom_id ?? '').split(':')
+    const id = rest.join(':')
+    const reply = (outcome) => this.hub.deferInteraction(interaction, outcome ? { outcome } : null).catch((e) => this.log(`could not answer a queue action: ${e.message}`))
+    const target = await this.commandTarget(interaction)
+    if (!target || target.error || !this.reportsQueue()) return reply('gone')
+    const { st, channelId } = target
+    const q = this.queueOf(st, channelId)
+    const qs = this.qs(st)
+    const edits = []
+    let outcome = null
+
+    if (action === 'merge') {
+      if (id === 'auto-on' || id === 'auto-off') {
+        st.mergeAuto.set(channelId, id === 'auto-on')
+      } else if (id === 'all') {
+        const eligible = q.filter((item) => !item.undelivered)
+        if (eligible.length > 1) {
+          const merged = eligible.slice(1).reduce((acc, item) => mergedOf(acc, item, acc.parts ? acc.id : newItemId(q, 'merged')), eligible[0])
+          q.splice(q.indexOf(eligible[0]), 1, merged)
+          for (const item of eligible.slice(1)) q.splice(q.indexOf(item), 1)
+          for (const part of merged.parts) if (part.ackId) edits.push([part.ackId, MERGED_ACK])
+        }
+      } else {
+        outcome = 'gone'
+      }
+    } else if (action === 'remove' || action === 'first' || action === 'retry') {
+      const item = q.find((candidate) => candidate.id === id)
+      if (!item) {
+        // It left since the app drew the list: started, or already gone.
+        outcome = qs.recent.get(id) === 'delivered' ? 'started' : 'gone'
+      } else if (action === 'remove') {
+        q.splice(q.indexOf(item), 1)
+        this.recordItemLeft(st, channelId, item, 'removed')
+        for (const part of this.queuedParts(item)) if (part.ackId) edits.push([part.ackId, REMOVED_FROM_QUEUE])
+      } else if (action === 'first') {
+        q.splice(q.indexOf(item), 1)
+        q.unshift(item)
+      } else {
+        item.undelivered = null
+      }
+    } else {
+      outcome = 'gone'
+    }
+
+    await reply(outcome)
+    this.markDirty()
+    this.queueChanged(st, channelId)
+    for (const [messageId, text] of edits) await this.editPost(st, channelId, messageId, text)
+    // A retried or reordered item may be ready now.
+    if (!outcome && action !== 'remove') this.flushQueues(st).catch((e) => this.log(`queue flush error: ${e.message}`))
+  }
+
+  // A message sent as fork, and /btw: a thread of its own under the same
+  // channel. The firstmate session is one, so the prompt waits for its turn
+  // like any prompt of another conversation, and is never an interrupt.
+  async forkConversation(st, info, channelId, { text, files = [], messageId = null, username = 'user', obligation = null, name = null, report = true }) {
+    const parentId = info.parentId ?? channelId
+    const threadName = name ?? threadNameFor(text, 80)
+    let thread
+    try {
+      thread = await this.hub.createThread(parentId, threadName)
+    } catch (e) {
+      const reason = `could not start a thread: ${e.message}`
+      if (report) await this.post(st, channelId, formatError(reason))
+      return { threadId: null, reason }
+    }
+    const forkInfo = { ...info, thread: safeLabel(threadName), parentId }
+    st.channels.set(thread.id, forkInfo)
+    if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
+    await this.post(st, thread.id, `${asSubtext(`Reusing context from <#${channelId}>`)}\n-# » **${username}:** ${text}`)
+    const d = await this.deliver(st, forkInfo, thread.id, text, files, messageId, obligation)
+    return { threadId: thread.id, d }
   }
 
   // ---- interactions --------------------------------------------------------

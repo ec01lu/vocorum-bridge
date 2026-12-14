@@ -12,7 +12,6 @@
 // sends INTERACTION_CREATE to this bot.
 import { asSubtext, formatDuration, formatError, truncate } from './render.js'
 import { btwThreadName, formatCleared, formatEcho } from './queue.js'
-import { safeLabel } from './bridge.js'
 
 const STRING = 3
 const INTEGER = 4
@@ -155,20 +154,18 @@ async function btwCommand(bridge, interaction, target) {
     return
   }
   const username = interaction.member?.user?.username ?? interaction.user?.username ?? 'user'
-  const parentId = info.parentId ?? channelId
-  const name = btwThreadName(text)
-  let thread
-  try {
-    thread = await bridge.hub.createThread(parentId, name)
-  } catch (e) {
-    await bridge.hub.respondInteraction(interaction, formatError(`could not start the btw thread: ${e.message}`))
+  const forked = await bridge.forkConversation(st, info, channelId, {
+    text,
+    username,
+    name: btwThreadName(text),
+    messageId: interaction.id,
+    report: false,
+  })
+  if (!forked.threadId) {
+    await bridge.hub.respondInteraction(interaction, formatError(`could not start the btw thread: ${forked.reason.replace(/^could not start a thread: /, '')}`))
     return
   }
-  st.channels.set(thread.id, { ...info, thread: safeLabel(name), parentId })
-  if (bridge.ownerId) await bridge.hub.addThreadMember(thread.id, bridge.ownerId).catch(() => undefined)
-  await bridge.post(st, thread.id, `${asSubtext(`Reusing context from <#${channelId}>`)}\n-# » **${username}:** ${text}`)
-  await bridge.deliver(st, st.channels.get(thread.id), thread.id, text, [], interaction.id)
-  await bridge.hub.respondInteraction(interaction, asSubtext(`Session forked! Continue in <#${thread.id}>`))
+  await bridge.hub.respondInteraction(interaction, asSubtext(`Session forked! Continue in <#${forked.threadId}>`))
 }
 
 async function contextUsageCommand(bridge, interaction, target) {
@@ -260,6 +257,11 @@ export async function handleInteraction(bridge, interaction) {
   // Component interactions (Kimaki's select menus and buttons).
   if (interaction.type === 3) {
     const customId = String(interaction.data?.custom_id ?? '')
+    // The hub's queue buttons: remove, first, retry, merge.
+    if (customId.startsWith('queue:')) {
+      await bridge.queueAction(interaction)
+      return
+    }
     if (!customId.startsWith(VERBOSITY_PREFIX)) return
     const target = await requireThread(bridge, interaction)
     if (!target) return

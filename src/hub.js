@@ -99,6 +99,18 @@ export class VocorumHub extends EventEmitter {
     return this.restHub('PUT', '/hub/activity', body)
   }
 
+  // The machine's queue report for one thread (delivery): the whole list on
+  // every change, under a seq that only grows.
+  async reportQueue(thread, body) {
+    return this.restHub('PUT', `/hub/queues/${encodeURIComponent(thread)}`, body)
+  }
+
+  // Every thread that has a list or a sleep, at connect: the machine's other
+  // lists are empty from then.
+  async sweepQueues(threads) {
+    return this.restHub('PUT', '/hub/queues', { threads })
+  }
+
   connect() {
     return new Promise((resolve, reject) => {
       this.closed = false
@@ -314,6 +326,13 @@ export class VocorumHub extends EventEmitter {
     const value = typeof reply === 'string' ? { content: reply } : { ...(reply ?? {}) }
     const data = { allowed_mentions: { parse: [], replied_user: false }, ...value }
     return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 4, data })
+  }
+
+  // A button the hub clicked for a person (a queue action) is answered with a
+  // deferred update (type 6): nothing is drawn, `data.outcome` is the answer.
+  async deferInteraction(interaction, data = null) {
+    if (!interaction?.id || !interaction?.token) return null
+    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 6, ...(data ? { data } : {}) })
   }
 
   // A component interaction answers by updating the message that holds it (type 7).
