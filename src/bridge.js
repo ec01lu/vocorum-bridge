@@ -972,7 +972,14 @@ export class Bridge {
     try {
       if (!fresh) {
         const now = (await this.hub.getThreadMeta(threadId))?.threads?.[0]
-        if (now?.role_line) return
+        if (now?.role_line) {
+          // A line a person set stays. The routine mark is a separate field: it
+          // is still said, unless the thread is marked already.
+          if (routine === undefined || now.lifecycle === 'routine') return
+          await this.hub.setThreadMeta(threadId, { routine })
+          this.metaState = 'yes'
+          return
+        }
       }
       await this.hub.setThreadMeta(threadId, { role_line: roleLine, ...(routine === undefined ? {} : { routine }) })
       this.metaState = 'yes'
