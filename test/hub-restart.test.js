@@ -68,3 +68,34 @@ test('a stop asked for while the bridge was down is carried out after a restart'
   fs.appendFileSync(env.sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
   await sleep(300)
 })
+
+const clockOf = async (threadId) => (await env.owner.req('GET', '/client/overview')).sessions?.find((x) => x.id === threadId)?.runStartedAt ?? null
+
+test('the run clock starts with the prompt, and a restart mid-turn keeps it', async (t) => {
+  if (needs(t)) return
+  const alpha = await env.channel('alpha')
+  const before = env.fake.prompts.length
+  await env.owner.send(alpha.id, 'a run with a clock')
+  await waitFor(() => env.fake.prompts.length > before, { what: 'the prompt' })
+  const thread = await waitFor(() => env.threadFor(alpha.id, 'a run with a clock'), { what: 'the thread' })
+  // Pi records the prompt 30 s ago and has not answered yet: the clock reads from the prompt,
+  // well before the 10 s renewal and before any answer step exists.
+  const startedAt = Date.now() - 30_000
+  fs.appendFileSync(env.sessionFile, userEntry(env.fake.prompts.at(-1).text, startedAt))
+  const seen = await waitFor(() => clockOf(thread.id), { what: 'the run clock', timeout: 4000 })
+  assert.equal(Number(seen), startedAt)
+
+  // A restart in the middle of the turn: the clock goes on from the same start.
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Working on the clock.', tool: {}, stopReason: 'toolUse', ts: startedAt + 5000 }))
+  await waitFor(async () => (await env.messages(thread.id)).some((m) => m.content === 'Working on the clock.'), { what: 'the step' })
+  await bridge.stop()
+  bridge = await env.startBridge()
+  const resumed = await waitFor(() => clockOf(thread.id), { what: 'the clock right after the restart', timeout: 4000 })
+  assert.equal(Number(resumed), startedAt)
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Still working.', tool: {}, stopReason: 'toolUse', ts: startedAt + 10_000 }))
+  await waitFor(async () => (await env.messages(thread.id)).some((m) => m.content === 'Still working.'), { what: 'the next step' })
+  const after = await waitFor(() => clockOf(thread.id), { what: 'the clock after the restart', timeout: 4000 })
+  assert.equal(Number(after), startedAt)
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
+  await sleep(300)
+})

@@ -418,12 +418,8 @@ export class Bridge {
       const waiting = this.isWaiting(st)
       const activeId = st.turn?.channelId ?? st.currentChannelId ?? st.awaiting?.channelId ?? null
       if (activeId) {
-        const startedAt = Math.round(Number(st.turn?.startedAt))
-        put(activeId, {
-          running: true,
-          waiting,
-          ...(Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
-        })
+        const startedAt = this.runStartedAt(st)
+        put(activeId, { running: true, waiting, ...(startedAt && { startedAt }) })
       } else if (waiting && st.waiting?.channelId) {
         put(st.waiting.channelId, { waiting: true })
       }
@@ -432,6 +428,15 @@ export class Bridge {
       }
     }
     return [...entries].map(([id, state]) => ({ id, ...state }))
+  }
+
+  // When the run began, if known: the turn's own start, or the prompt Pi
+  // recorded for the run in progress (before its first answer step, and after
+  // a restart that found the turn already open). Never a guess before Pi
+  // recorded the prompt.
+  runStartedAt(st) {
+    const at = Math.round(Number(st.turn?.startedAt ?? (st.currentChannelId ? st.lastPromptAt : null)))
+    return Number.isSafeInteger(at) && at > 0 ? at : null
   }
 
   async reportActivity() {
@@ -1093,6 +1098,8 @@ export class Bridge {
     const channel = this.channelFromPrompt(st, lastUser.text)
     st.currentChannelId = channel
     st.lastChannelId = channel
+    // The run began when Pi recorded its prompt, not when this process looked.
+    st.lastPromptAt = Number(lastUser.timestamp) || st.lastPromptAt
   }
 
   channelFromPrompt(st, text) {
@@ -1155,6 +1162,8 @@ export class Bridge {
         if (st.awaiting?.channelId === st.currentChannelId) st.awaiting = null
         st.turn = null
         st.lastPromptAt = Number(e.timestamp) || Date.now()
+        // The clock starts here, not at the next 10 s report.
+        this.activityChanged()
         continue
       }
       if (e.type !== 'message' || e.role !== 'assistant') {
