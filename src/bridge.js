@@ -322,6 +322,7 @@ export class Bridge {
     // layout is known (see catchUp), not left to the gateway's replay buffer.
     this.catchUpNeeded = true
     await this.reconcile()
+    await this.primePanes()
     await this.sayHello()
     await this.registerCommands()
     this.firstConnect = false
@@ -761,30 +762,7 @@ export class Bridge {
     if (this.polling || this.stopping) return
     this.polling = true
     try {
-      if (!this.herdr && Date.now() >= this.herdrRetryAt) {
-        this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
-        await this.connectHerdr()
-      }
-      let panes = []
-      if (this.herdr) {
-        try {
-          panes = await this.herdr.paneList()
-        } catch (e) {
-          this.log(`herdr pane list error: ${e.message}; rediscovering in ${HERDR_RETRY_MS}ms`)
-          this.herdr.close()
-          this.herdr = null
-          this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
-        }
-      }
-
-      if (Date.now() - this.lastReconcile > (this.cfg.herdr.reconcileMs || 30_000)) {
-        try {
-          await this.reconcile()
-        } catch (e) {
-          this.log(`reconcile error: ${e.message}`)
-        }
-      }
-
+      const panes = await this.scanPanes()
       for (const st of this.homes.values()) {
         await this.pollHome(st, panes)
       }
@@ -799,6 +777,53 @@ export class Bridge {
       this.polled = true
       await this.flushQueueReports()
       await this.syncJobs()
+    } finally {
+      this.polling = false
+    }
+  }
+
+  // Herdr and its panes, rediscovered when it is away: the panes every home's
+  // delivery and run state depend on.
+  async scanPanes() {
+    if (!this.herdr && Date.now() >= this.herdrRetryAt) {
+      this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
+      await this.connectHerdr()
+    }
+    let panes = []
+    if (this.herdr) {
+      try {
+        panes = await this.herdr.paneList()
+      } catch (e) {
+        this.log(`herdr pane list error: ${e.message}; rediscovering in ${HERDR_RETRY_MS}ms`)
+        this.herdr.close()
+        this.herdr = null
+        this.herdrRetryAt = Date.now() + HERDR_RETRY_MS
+      }
+    }
+
+    if (Date.now() - this.lastReconcile > (this.cfg.herdr.reconcileMs || 30_000)) {
+      try {
+        await this.reconcile()
+      } catch (e) {
+        this.log(`reconcile error: ${e.message}`)
+      }
+    }
+    return panes
+  }
+
+  // Before a hello: the hub gives the messages owed to this machine again the
+  // moment it answers, and taking one needs herdr and the firstmate pane. The
+  // panes are read (and each home's session attached) first, so a message sent
+  // while the bridge was down is delivered instead of refused as "not running".
+  async primePanes() {
+    while (this.polling && !this.stopping) await new Promise((r) => setTimeout(r, 25))
+    if (this.stopping) return
+    this.polling = true
+    try {
+      const panes = await this.scanPanes()
+      for (const st of this.homes.values()) await this.pollHome(st, panes)
+    } catch (e) {
+      this.log(`pane scan before hello failed: ${e.message}`)
     } finally {
       this.polling = false
     }
