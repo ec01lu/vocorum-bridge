@@ -1759,13 +1759,14 @@ export class Bridge {
   // its own session side by side. A firstmate home has one live session, so a
   // prompt for another conversation waits its turn instead of interrupting and
   // stealing the current answer; the accepted ⚠ row. Nothing is ever dropped.
-  async deliver(st, info, conversationId, text, files = [], messageId = null, obligation = null) {
+  async deliver(st, info, conversationId, text, files = [], messageId = null, obligation = null, messageChannelId = null) {
     const capped = capText(text)
     if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
 
     const running = this.isBusy(st) ? (st.currentChannelId ?? st.awaiting?.channelId ?? null) : null
     if (running && running !== conversationId) {
-      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId, obligation })
+      // messageChannelId: where the message lives, when that is not the thread it runs in (a fork); the receipt names it.
+      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId, obligation, messageChannelId })
       this.markDirty()
       this.log(`${st.home.name}: holding a prompt for ${conversationId} until ${running} finishes`)
       return { ok: true, held: true }
@@ -1912,18 +1913,18 @@ export class Bridge {
     if (!info) {
       if (next.obligation) {
         await this.settleObligation(
-          { id: next.messageId, channel_id: next.channelId },
+          { id: next.messageId, channel_id: next.messageChannelId ?? next.channelId },
           next.obligation,
           { outcome: 'undelivered', reason: 'the thread for this prompt is no longer available', sessionId: st.sessionId ?? null },
         )
       }
       return
     }
-    const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null)
+    const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null, next.messageChannelId ?? null)
     // Held again by a turn that started meanwhile: it is back in pending.
     if (d.held || !next.obligation) return
     await this.settleObligation(
-      { id: next.messageId, channel_id: next.channelId },
+      { id: next.messageId, channel_id: next.messageChannelId ?? next.channelId },
       next.obligation,
       d.ok ? { outcome: 'accepted', sessionId: st.sessionId ?? null } : { outcome: 'undelivered', reason: d.reason, sessionId: st.sessionId ?? null },
     )
@@ -2056,7 +2057,7 @@ export class Bridge {
     for (const item of held) {
       if (!item.obligation) continue
       await this.settleObligation(
-        { id: item.messageId, channel_id: item.channelId },
+        { id: item.messageId, channel_id: item.messageChannelId ?? item.channelId },
         item.obligation,
         { outcome: 'undelivered', reason: 'the prompt was aborted before it ran', sessionId: st.sessionId ?? null },
       )
@@ -2436,7 +2437,8 @@ export class Bridge {
     if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
     this.describeThread(thread.id, this.roleLineOf(st, info), { fresh: true })
     await this.post(st, thread.id, `${asSubtext(`Reusing context from <#${channelId}>`)}\n-# » **${username}:** ${text}`)
-    const d = await this.deliver(st, forkInfo, thread.id, text, files, messageId, obligation)
+    // The message stays in the thread it was sent in; only its prompt runs in the fork.
+    const d = await this.deliver(st, forkInfo, thread.id, text, files, messageId, obligation, channelId)
     return { threadId: thread.id, d }
   }
 

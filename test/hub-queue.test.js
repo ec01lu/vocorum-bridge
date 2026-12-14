@@ -205,6 +205,30 @@ test('a message sent as fork starts a thread of its own and never interrupts', a
   await waitFor(async () => (await env.messages(forked.id)).some((m) => m.content === 'Fork answered.'), { what: 'the fork answer' })
 })
 
+test('a message sent as fork while a run is going gets its receipt when its prompt is typed', async (t) => {
+  if (needs(t)) return
+  fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for a held fork`))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Fork run.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await env.messages(thread().id)).some((m) => m.content === 'Fork run.'), { what: 'the run' })
+  const before = env.fake.prompts.length
+  const sent = await send(thread().id, 'a side question held for the run', 'fork')
+  const forked = await waitFor(() => env.threadFor(run.channel.id, 'a side question held for the run'), { what: 'the fork thread' })
+  await sleep(300)
+  assert.equal(env.fake.prompts.length, before, 'the fork waits for the run')
+  assert.equal((await messageOf(sent.id)).inbox?.state, 'committed')
+  env.finishTurn('Fork run done.')
+  await waitFor(() => env.fake.prompts.length > before, { what: 'the fork prompt' })
+  assert.match(env.fake.prompts.at(-1).text, new RegExp(`^\\[vocorum channel=${forked.id} #alpha`))
+  const m = await waitFor(async () => {
+    const x = await messageOf(sent.id)
+    return x?.inbox?.state === 'accepted' ? x : null
+  }, { what: 'the accepted receipt' })
+  assert.equal(m.fork_thread, forked.id)
+  fs.appendFileSync(env.sessionFile, userEntry(env.fake.prompts.at(-1).text))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Held fork answered.' }))
+  await waitFor(async () => (await env.messages(forked.id)).some((x) => x.content === 'Held fork answered.'), { what: 'the fork answer' })
+})
+
 test('the Kimaki-style `. queue` suffix still queues, and the hub lists it too', async (t) => {
   if (needs(t)) return
   fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for the suffix`))
