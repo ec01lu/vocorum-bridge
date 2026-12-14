@@ -494,3 +494,37 @@ test('an outcome recorded while the hub was away is said again at connect', asyn
   assert.deepEqual(sweeps[1][0].left.map((e) => e.messageId), ['10'])
   assert.equal(b.qs(st).left.get('2')?.length ?? 0, 0)
 })
+
+test('deleting one message of a merged item leaves a plain item that is not reported as merged', async () => {
+  const { b, st, calls, click } = standIn()
+  b.polled = true
+  const edits = []
+  b.hub.editMessage = async (channel, id, content) => edits.push({ id, content })
+  await b.enqueue(st, '2', { text: 'one', messageId: '10', ackReplyTo: '10' })
+  await b.enqueue(st, '2', { text: 'two', messageId: '11', ackReplyTo: '11' })
+  await b.queueAction(click('merge', 'all'))
+  const [merged] = st.queues.get('2')
+  assert.equal(merged.parts.length, 2)
+
+  await b.onMessageDelete({ id: '10' })
+  const q = st.queues.get('2')
+  assert.equal(q.length, 1)
+  assert.equal(q[0].parts, undefined, 'one message left is no merge')
+  assert.equal(q[0].messageId, '11')
+  assert.equal(q[0].text, 'two')
+  await b.flushQueueReports()
+  const item = calls.report.at(-1).body.items[0]
+  assert.equal(item.messageId, '11')
+  assert.equal(item.parts, undefined)
+  assert.match(edits.at(-1).content, /Queued at position 1/)
+
+  // When it is sent it is a plain delivery, not part of a merge.
+  st.turn = null
+  st.currentChannelId = null
+  st.firstmatePane = { pane_id: 'p1', agent_status: 'idle' }
+  b.deliver = async () => ({ ok: true })
+  await b.deliverNextQueued(st, '2')
+  await b.flushQueueReports()
+  const delivered = calls.report.flatMap((r) => r.body.left).filter((e) => e.outcome === 'delivered')
+  assert.deepEqual(delivered.map((e) => [e.messageId, e.mergedInto ?? null]), [['11', null]])
+})

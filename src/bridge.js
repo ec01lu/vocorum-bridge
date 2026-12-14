@@ -2003,6 +2003,14 @@ export class Bridge {
       item.files = item.parts.flatMap((p) => p.files ?? [])
       this.recordLeft(st, channelId, { id: part.id, messageId: part.messageId, outcome: 'removed' })
       if (part.ackId) await this.editPost(st, channelId, part.ackId, REMOVED_FROM_QUEUE)
+      if (item.parts.length === 1) {
+        // One message left is no merge: it is a plain item again, linked to its message.
+        const [only] = item.parts
+        const single = { id: only.id, text: only.text, messageId: only.messageId, files: only.files ?? [], ackId: only.ackId, at: only.at, ...(only.command && { command: only.command }) }
+        const at = queue.indexOf(item)
+        if (at >= 0) queue.splice(at, 1, single)
+        if (only.ackId) await this.editPost(st, channelId, only.ackId, queueAck({ position: at + 1 }))
+      }
     } else {
       queue.splice(queue.indexOf(item), 1)
       this.recordItemLeft(st, channelId, item, 'removed')
