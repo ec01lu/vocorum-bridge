@@ -609,3 +609,27 @@ test('a message for a channel that cannot be resolved yet is retried, not answer
   assert.equal(acks.length, 1)
   assert.equal(acks[0].body.outcome, 'accepted')
 })
+
+test('a newer revision of a message that was already typed is answered, not typed again', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, editMessage: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState())
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello' }
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 1 } })
+  assert.equal(bridge.herdr.prompts.length, 1)
+  // A fenced reassignment back to this machine: same id, revision + 1.
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 2 } })
+  assert.equal(bridge.herdr.prompts.length, 1, 'the prompt is typed once')
+  assert.deepEqual(acks.map((a) => [a.body.revision, a.body.outcome]), [[1, 'accepted'], [2, 'accepted']])
+  // Another message, a later revision that skips one.
+  const st = homeState({ queues: new Map() })
+  bridge.homes.set('h', st)
+  await bridge.onMessage({ ...m, id: '112', obligation: { id: 'ob-2', revision: 1 } })
+  const typed = bridge.herdr.prompts.length
+  await bridge.onMessage({ ...m, id: '112', obligation: { id: 'ob-2', revision: 3 } })
+  assert.equal(bridge.herdr.prompts.length, typed)
+  assert.deepEqual(acks.at(-1).body, { messageId: '112', threadId: '222', sessionId: 'sess-1', revision: 3, outcome: 'accepted' })
+})

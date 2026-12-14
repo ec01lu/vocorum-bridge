@@ -1402,6 +1402,15 @@ export class Bridge {
     return null
   }
 
+  // A copy of the message still waiting for its turn, held or queued.
+  waitsForTurn(messageId) {
+    for (const st of this.homes.values()) {
+      if (st.pending.some((item) => item.messageId === messageId)) return true
+      if (this.queuedItemFor(st, messageId)) return true
+    }
+    return false
+  }
+
   receiptForMessage(id) {
     for (const receipt of this.deliveryReceipts.values()) {
       if (receipt.messageId === id) return receipt
@@ -1445,13 +1454,18 @@ export class Bridge {
     if (obligation) {
       this.inFlight.add(key)
       try {
-        if (this.deliveryReceipts.has(key) || this.heldObligation(key)) {
-          // A newer revision is a fenced replacement: the message may be taken
-          // again, and every older waiting copy of it goes first.
+        const prior = this.receiptForMessage(m.id)
+        if (this.waitsForTurn(m.id)) {
+          // A newer revision is a fenced replacement: a copy still waiting (held
+          // or queued) is replaced, and the message is taken again once.
           await this.dropWaitingCopies(m.id)
           this.seen.delete(m.id)
+        } else if (prior && (this.deliveryReceipts.has(key) || this.heldObligation(key))) {
+          // Already typed: the message is taken, so the new revision gets the
+          // answer saved then, and the prompt is not typed a second time.
+          result = { outcome: prior.outcome, reason: prior.reason, sessionId: prior.sessionId }
         }
-        result = await this.takeMessage(m)
+        result ??= await this.takeMessage(m)
       } finally {
         this.inFlight.delete(key)
       }
