@@ -408,3 +408,55 @@ test('a call that clears is closed, and the same call again is a new page', asyn
   assert.equal(st.question.briefing, undefined)
   assert.match(posts.at(-1).content, /need a token/)
 })
+
+// Crew chat's own test report (src/serve/reader.rs): the rows it reads as boxes.
+const CREW_CHAT_REPORT = `# Shorts numbering
+
+## Decision needed
+
+| # | Question | Options | Recommended |
+|---|---|---|---|
+| 1 | How Shorts number picks | 1..N per Short · blog ranks (1, 3, 10) | **1..N** |
+| 2 | Keep "under $N" titles? | Keep, thresholds with a wide margin · Drop them · Add dated prices | **Keep, wide margin, re-check weekly** |
+| 3 | Install the server unit? | Unit (starts with WSL) · always-on setting only | Unit: Windows cannot start the server itself |
+| 4 | Adopt [the style](https://x.example/a)? | \`yes\` · no | Maybe later |
+
+## Details
+
+| Thing | Check |
+|---|---|
+| a | ✓ |
+`
+
+test('the Decisions table is split as crew chat splits it: first-word match, links and code as words', () => {
+  const d = decisionsOf(CREW_CHAT_REPORT)
+  assert.equal(d.length, 4)
+  assert.deepEqual(d[0], { id: 'D1', question: 'How Shorts number picks', options: ['1..N per Short', 'blog ranks (1, 3, 10)'], recommended: 0 })
+  // "**Keep**, wide margin" is the one option that starts with Keep: no fourth option is made up.
+  assert.deepEqual(d[1].options, ['Keep, thresholds with a wide margin', 'Drop them', 'Add dated prices'])
+  assert.equal(d[1].recommended, 0)
+  assert.equal(d[2].options[d[2].recommended], 'Unit (starts with WSL)')
+  assert.equal(d[3].question, 'Adopt the style?')
+  assert.deepEqual(d[3].options, ['Maybe later', 'yes', 'no'])
+  assert.equal(d[3].recommended, 0)
+  // A first word two options share is no match: the recommendation is added first.
+  const two = decisionsOf('## Decisions\n\n| Question | Options | Recommended |\n|---|---|---|\n| Which? | Keep it · Keep that · Drop | **Keep, wide** |\n')
+  assert.deepEqual(two[0].options, ['Keep, wide', 'Keep it', 'Keep that', 'Drop'])
+  assert.equal(two[0].recommended, 0)
+})
+
+test('a report as large as crew chat reads is read, and two rows with one id make two valid items', () => {
+  const home = path.join(env.root, 'big-home')
+  fs.mkdirSync(path.join(home, 'data', 'big'), { recursive: true })
+  const filler = '\nSome words in the report.'.repeat(12_000)
+  fs.writeFileSync(path.join(home, 'data', 'big', 'report.md'), `# R\n${filler}\n\n## Decisions\n\n| # | Question | Options | Recommended |\n|---|---|---|---|\n| 1 | One? | a · b | **a** |\n| 1 | Two? | c · d | **d** |\n`)
+  assert.ok(fs.statSync(path.join(home, 'data', 'big', 'report.md')).size > 256 * 1024)
+  const found = readDecisions(home, 'big')
+  assert.equal(found.length, 2)
+  const briefing = buildBriefing({ task: 'big', body: 'x', decisions: found })
+  const ids = briefing.sections[0].items.map((i) => i.id)
+  assert.equal(new Set(ids).size, 2, 'the hub refuses two items with one id')
+  assert.deepEqual(briefing.sections[0].items.map((i) => i.title), ['D1 · One?', 'D1 · Two?'])
+  const answers = briefing.sections[0].items.map((i, n) => ({ id: i.id, title: i.title, state: 'answered', answer: ['a', 'd'][n] }))
+  assert.equal(answerTurn({ task: 'big', data: { answers } }).split('\n')[0], 'About big: D1 a, D1 d.')
+})

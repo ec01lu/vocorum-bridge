@@ -13,7 +13,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const MAX_REPORT_BYTES = 256 * 1024
+const MAX_REPORT_BYTES = 1 << 20
 const MAX_DECISIONS = 12
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
 
@@ -34,15 +34,31 @@ const clip = (text, max) => {
   return chars.length > max ? `${chars.slice(0, max - 1).join('').trimEnd()}…` : chars.join('')
 }
 
-// Markdown inside a table cell, as plain words.
+// Markdown inside a table cell, as plain words, exactly as crew chat reads it
+// (src/serve/reader.rs plain): link text without its target, no bold marks or
+// code ticks, an escaped pipe as a pipe.
 function plain(cell) {
-  return String(cell ?? '')
-    .replace(/\*\*(.+?)\*\*/g, '$1')
-    .replace(/__(.+?)__/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim()
+  let out = ''
+  let rest = String(cell ?? '')
+  for (;;) {
+    const i = rest.indexOf('[')
+    if (i < 0) break
+    const after = rest.slice(i + 1)
+    const close = after.indexOf('](')
+    const first = after.indexOf(']')
+    if (close >= 0 && close === first) {
+      const tail = after.slice(close + 2)
+      const end = tail.indexOf(')')
+      if (end < 0) break
+      out += rest.slice(0, i) + after.slice(0, close)
+      rest = tail.slice(end + 1)
+    } else {
+      out += rest.slice(0, i + 1)
+      rest = after
+    }
+  }
+  out += rest
+  return out.replaceAll('**', '').replaceAll('`', '').replaceAll('\\|', '|').split(/\s+/).filter(Boolean).join(' ')
 }
 
 const headingLevel = (line) => {
@@ -68,14 +84,33 @@ function sameOption(option, rec) {
   return o === r || starts(o, r) || starts(r, o)
 }
 
+// The option whose first word is the recommendation's first word, when only one
+// option has it: "**Keep**, wide margin" is "Keep, thresholds with a wide margin".
+function sameFirstWord(options, rec) {
+  const first = (text) => String(text).split(/[^\p{L}\p{N}]/u)[0].toLowerCase()
+  const want = first(rec)
+  if (!want) return -1
+  const hits = options.map((o, i) => (first(o) === want ? i : -1)).filter((i) => i >= 0)
+  return hits.length === 1 ? hits[0] : -1
+}
+
 // The recommendation in a cell: its bold words when it has any, else the words
-// before an explanation.
+// before an explanation (crew chat's `recommended`).
 function recommendedOf(cell) {
-  const bold = /\*\*(.+?)\*\*/.exec(cell)
-  if (bold) return plain(bold[1])
+  const start = cell.indexOf('**')
+  if (start >= 0) {
+    const len = cell.slice(start + 2).indexOf('**')
+    if (len >= 0) return plain(cell.slice(start + 2, start + 2 + len))
+  }
   const p = plain(cell)
   const cuts = [':', ' — ', ' - ', ';', ' (', '. '].map((s) => p.indexOf(s)).filter((i) => i >= 0)
   return (cuts.length ? p.slice(0, Math.min(...cuts)) : p).trim()
+}
+
+// Crew chat's clip: the first max-1 characters and an ellipsis.
+const clipLike = (text, max) => {
+  const chars = [...text]
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
 }
 
 function decisionRows(rows) {
@@ -87,22 +122,24 @@ function decisionRows(rows) {
   const rec = find((h) => h.includes('recommend') || h.includes('default') || h.includes('suggest'))
   if (question < 0 || (options < 0 && rec < 0)) return []
   const out = []
-  rows.slice(1).forEach((row, n) => {
-    const q = clip(plain(row[question]), 300)
-    if (!q) return
-    const opts = (options >= 0 ? String(row[options] ?? '').split('·') : []).map((o) => clip(plain(o), 120)).filter(Boolean)
+  for (const [n, row] of rows.slice(1).entries()) {
+    const q = clipLike(plain(row[question] ?? ''), 300)
+    if (!q) continue
+    const opts = (options >= 0 ? String(row[options] ?? '').split('·') : []).map((o) => clipLike(plain(o), 120)).filter(Boolean)
     const r = rec >= 0 ? recommendedOf(String(row[rec] ?? '')) : ''
     let pick = 0
     if (r) {
-      const at = opts.findIndex((o) => sameOption(o, r))
+      let at = opts.findIndex((o) => sameOption(o, r))
+      if (at < 0) at = sameFirstWord(opts, r)
       if (at >= 0) pick = at
-      else opts.unshift(clip(r, 120))
+      else opts.unshift(clipLike(r, 120))
     }
-    if (!opts.length) return
-    const given = plain(id >= 0 ? row[id] : '')
-    out.push({ id: !given || /^\d+$/.test(given) ? `D${given || n + 1}` : clip(given, 8), question: q, options: [...new Set(opts)], recommended: pick })
-  })
-  return out.slice(0, MAX_DECISIONS)
+    if (!opts.length) continue
+    const given = plain(id >= 0 ? (row[id] ?? '') : '')
+    out.push({ id: !given || /^\d+$/.test(given) ? `D${given || n + 1}` : clipLike(given, 8), question: q, options: opts, recommended: pick })
+    if (out.length === MAX_DECISIONS) break
+  }
+  return out
 }
 
 // The first table under a "Decision…" heading whose columns name a question and
@@ -147,14 +184,35 @@ export function readDecisions(homePath, task) {
 // the status carries, `decisions` the report's table (empty: a written answer).
 export function buildBriefing({ task, body, decisions = [], at = null }) {
   const asked = decisions.length > 0
+  // The hub keys answers by item id: ids are unique and plain, the person reads
+  // the report's own label in the title (the answer line reads it back from there).
+  const taken = new Set()
+  const idFor = (label) => {
+    const stem = String(label).replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 28) || 'D'
+    let id = stem
+    for (let n = 2; taken.has(id); n++) id = `${stem}-${n}`
+    taken.add(id)
+    return id
+  }
   const items = asked
-    ? decisions.map((d) => ({
-        id: d.id,
-        title: clip(`${d.id} · ${d.question}`, 200),
-        badge: 'your call',
-        text: [clip(`Recommended: ${d.options[d.recommended] ?? d.options[0]}`, 2000)],
-        choices: d.options.slice(0, 12).map((label, i) => ({ label, ...(i === d.recommended && { primary: true }) })),
-      }))
+    ? decisions.map((d) => {
+        const labels = []
+        const choices = []
+        d.options.forEach((label, i) => {
+          const dup = labels.indexOf(label)
+          if (dup >= 0 && i === d.recommended) choices[dup].primary = true
+          if (dup >= 0 || choices.length >= 12) return
+          labels.push(label)
+          choices.push({ label, ...(i === d.recommended && { primary: true }) })
+        })
+        return {
+          id: idFor(d.id),
+          title: clip(`${d.id} · ${d.question}`, 200),
+          badge: 'your call',
+          text: [clip(`Recommended: ${d.options[d.recommended] ?? d.options[0]}`, 2000)],
+          choices,
+        }
+      })
     : [
         {
           id: 'call',
@@ -182,6 +240,10 @@ function optionWord(text) {
   return /^[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s
 }
 
+// The report's own label for a decision (D1, D7), which the item's title starts
+// with; the item id is only the hub's key and may carry a suffix to be unique.
+const labelOf = (a) => (typeof a.title === 'string' && a.title.includes(' · ') ? a.title.split(' · ')[0] : a.id)
+
 // What the Send becomes: crew chat's line, `About <task>: D1 yes, D2 up-down
 // flats.`, then the hub's own shape of the answers for an agent that reads it.
 export function answerTurn({ task, data }) {
@@ -193,9 +255,9 @@ export function answerTurn({ task, data }) {
   if (answers.length === 1 && answers[0].id === 'call') {
     line = `About ${task}: ${done[0]?.answer ?? 'skipped'}`
   } else {
-    const parts = [...done.map((a) => `${a.id} ${optionWord(a.answer)}`), ...skipped.map((a) => `${a.id} skipped`)]
+    const parts = [...done.map((a) => `${labelOf(a)} ${optionWord(a.answer)}`), ...skipped.map((a) => `${labelOf(a)} skipped`)]
     line = `About ${task}: ${parts.join(', ')}${parts.length ? '.' : ''}`
-    if (open.length) line += ` Left open: ${open.map((a) => a.id).join(', ')}.`
+    if (open.length) line += ` Left open: ${open.map(labelOf).join(', ')}.`
   }
   const json = JSON.stringify({ answers })
   return json.length <= 6000 ? `${line}\n\nWorkspace status: answers ${json}` : line
