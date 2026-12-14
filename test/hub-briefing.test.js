@@ -382,3 +382,29 @@ test('a Send is typed once: not again after a restart, nor when two Sends overla
   await again.b.workspaceAction(sendClick('after-restart'))
   assert.deepEqual(typedAgain, [])
 })
+test('a call that clears is closed, and the same call again is a new page', async () => {
+  let published = 0
+  const { b, st, home, closes, posts } = standIn({ publish: async () => ({ v: ++published }) })
+  await b.refreshWaiting(st)
+  assert.equal(published, 1)
+  assert.equal(st.question.briefing.v, 1)
+  // The call clears: its page is closed and nothing is remembered of it.
+  fs.writeFileSync(path.join(home, 'state', 'a-task.status'), 'done [at=1]: ok\n')
+  await b.refreshWaiting(st)
+  assert.equal(closes.length, 1)
+  assert.equal(st.waiting, null)
+  assert.equal(st.question, null)
+  // The same words again are a new call.
+  fs.writeFileSync(path.join(home, 'state', 'a-task.status'), `needs-decision [at=${Math.floor(Date.now() / 1000)}]: Which one?\n`)
+  await b.refreshWaiting(st)
+  assert.equal(published, 2)
+  assert.ok(st.waiting)
+  assert.equal(st.question.briefing.v, 2)
+
+  // The hold turns into a plain block: the page nobody can answer is closed, the line is posted.
+  fs.writeFileSync(path.join(home, 'state', 'a-task.status'), `blocked [at=${Math.floor(Date.now() / 1000)}]: need a token\n`)
+  await b.refreshWaiting(st)
+  assert.equal(closes.length, 2)
+  assert.equal(st.question.briefing, undefined)
+  assert.match(posts.at(-1).content, /need a token/)
+})

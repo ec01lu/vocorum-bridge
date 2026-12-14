@@ -887,17 +887,22 @@ export class Bridge {
     const statusKey = hold?.key ?? null
     const key = blocked ? `pane:${st.firstmatePane?.pane_id ?? 'blocked'}` : statusKey
     if (!key) {
-      if (st.waiting) {
+      if (st.waiting || st.question) {
         st.waiting = null
+        // The call is over: its page is closed unless it was answered, and the
+        // same words later are a new call, not this one still standing.
+        await this.closeCall(st)
+        st.question = null
         this.markDirty()
         this.activityChanged()
-        await this.closeCall(st)
       }
       return
     }
     if (st.waiting?.key === key) return
     if (st.question?.key === key) {
+      // The same call after a restart: waiting again, nothing to post.
       st.waiting = { key, channelId: st.question.channelId }
+      this.activityChanged()
       return
     }
     const channelId = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
@@ -915,6 +920,9 @@ export class Bridge {
         return
       }
     }
+    // A different call that is not a page: the page of the one it replaces
+    // would keep a Send nobody reads.
+    await this.closeCall(st)
     const who = this.ownerId ? ` <@${this.ownerId}>` : ''
     const reason = key.startsWith('pane:')
       ? 'firstmate is waiting for an answer in its pane'
