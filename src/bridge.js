@@ -173,6 +173,7 @@ export class Bridge {
     this.catchUpNeeded = false
     this.firstConnect = true
     this.seen = new Map()
+    this.plainTakes = new Map()
     this.inFlight = new Set()
     this.logTimes = new Map()
     this.outbox = []
@@ -1471,7 +1472,12 @@ export class Bridge {
         this.inFlight.delete(key)
       }
     } else {
-      result = await this.takeMessage(m)
+      // Kept as a promise: a copy that arrives with an obligation while this
+      // take still runs, or after it, is answered with how it went.
+      const take = this.takeMessage(m)
+      this.plainTakes.set(m.id, take)
+      if (this.plainTakes.size > SEEN_MAX) this.plainTakes.delete(this.plainTakes.keys().next().value)
+      result = await take
     }
     // Not a final state: forget the mark so a re-give or catchUp retries.
     if (result.outcome === 'retry') this.seen.delete(m.id)
@@ -1486,9 +1492,14 @@ export class Bridge {
     if (!this.ownerId) return { outcome: 'retry', reason: 'the bridge is not connected to a server yet' }
     if (this.markSeen(m.id)) {
       const prev = this.receiptForMessage(m.id)
-      return prev
-        ? { outcome: prev.outcome, reason: prev.reason, sessionId: prev.sessionId }
-        : { outcome: 'undelivered', reason: 'the message was already taken' }
+      if (prev) return { outcome: prev.outcome, reason: prev.reason, sessionId: prev.sessionId }
+      // Taken with no obligation: the answer is how that take went, and
+      // accepted when the bridge has it (docs/delivery.md, "The bot").
+      const earlier = await this.plainTakes.get(m.id)
+      if (earlier && earlier.outcome !== 'accepted' && earlier.outcome !== 'held' && earlier.outcome !== 'retry') {
+        return { outcome: earlier.outcome, reason: earlier.reason, sessionId: earlier.sessionId }
+      }
+      return { outcome: 'accepted', sessionId: earlier?.sessionId ?? null }
     }
     if (m.author?.bot) return { outcome: 'ignored' }
     if (m.type !== undefined && m.type !== 0 && m.type !== 19) return { outcome: 'ignored' }

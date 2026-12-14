@@ -633,3 +633,28 @@ test('a newer revision of a message that was already typed is answered, not type
   assert.equal(bridge.herdr.prompts.length, typed)
   assert.deepEqual(acks.at(-1).body, { messageId: '112', threadId: '222', sessionId: 'sess-1', revision: 3, outcome: 'accepted' })
 })
+
+test('a message taken with no obligation and later given with one is answered with how it went', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, post: async () => {}, sendMessage: async () => ({ id: 'e1' }), ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState())
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello' }
+  await bridge.onMessage(m)
+  assert.equal(bridge.herdr.prompts.length, 1)
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 1 } })
+  assert.equal(bridge.herdr.prompts.length, 1, 'typed once')
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'accepted')
+
+  // A plain take that was refused stays refused when the obligation arrives.
+  bridge.herdr.agentRead = async () => screen({ draft: 'half a thought' })
+  const n = { ...m, id: '113' }
+  await bridge.onMessage(n)
+  assert.equal(bridge.herdr.prompts.length, 1)
+  await bridge.onMessage({ ...n, obligation: { id: 'ob-2', revision: 1 } })
+  assert.equal(acks.at(-1).body.outcome, 'undelivered')
+  assert.match(acks.at(-1).body.reason, /unsent text/)
+})
