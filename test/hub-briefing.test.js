@@ -175,6 +175,7 @@ test('blocked and a pane waiting for an answer keep the plain Question line', as
 
 function standIn({ publish }) {
   const posts = []
+  const closes = []
   const b = new Bridge({ hub: { stateDir: env.root }, herdr: { pollMs: 1000 }, homes: [] }, { log: () => {} })
   b.hub = {
     publishBriefing: publish,
@@ -183,6 +184,9 @@ function standIn({ publish }) {
       return { id: `m${posts.length}` }
     },
     getChannel: async () => ({ id: '2', parent_id: '1', type: 11, name: 'a thread' }),
+    closeWorkspaceItem: async (channel, item) => {
+      closes.push({ channel, item })
+    },
   }
   b.broker = async (_st, id) => id
   b.ownerId = '9'
@@ -201,9 +205,14 @@ function standIn({ publish }) {
     firstmatePane: { pane_id: 'p1', agent_status: 'idle' },
     waiting: null,
     question: null,
+    cursors: new Map(),
+    verbosity: new Map(),
+    bannered: new Set(),
+    mergeAuto: new Map(),
+    workers: new Map(),
   }
   b.homes.set('h', st)
-  return { b, st, posts, home }
+  return { b, st, posts, home, closes }
 }
 
 test('a Send from an older page version is not typed as the current call\'s answer', async () => {
@@ -332,4 +341,44 @@ test('the status line keeps its key, and now yields the task, the state and when
   assert.equal(readHomeStatus(home), 'status: the home needs a decision: pick one')
   fs.writeFileSync(path.join(home, 'state', 'x-task.status'), 'done [at=2]: ok\n')
   assert.equal(readHomeStatus(home), null)
+})
+
+const sendOf = (answer = 'ship it', v = 1) => ({ name: 'briefing', item: 'status', v, data: { answers: [{ id: 'call', state: 'answered', answer }] } })
+const sendClick = (id = 'click') => ({ id, channel_id: '2', data: { custom_id: 'ws:status:1:send' }, member: { user: { id: '9' } } })
+
+test('a Send is typed once: not again after a restart, nor when two Sends overlap', async () => {
+  const { b, st } = standIn({ publish: async () => ({ v: 1 }) })
+  const typed = []
+  const deferred = []
+  let release
+  const gate = new Promise((r) => (release = r))
+  b.deliver = async (_st, _info, _channel, text) => {
+    typed.push(text)
+    await gate
+    return { ok: true }
+  }
+  b.hub.workspaceAction = async () => sendOf()
+  b.hub.deferInteraction = async (i) => deferred.push(i.id)
+  st.question = { key: 'k', channelId: '2', briefing: { item: 'status', v: 1, task: 'call-b', answered: false } }
+  // Two Sends while the first turn is still being typed.
+  const first = b.workspaceAction(sendClick('one'))
+  const second = b.workspaceAction(sendClick('two'))
+  await new Promise((r) => setTimeout(r, 20))
+  release()
+  await Promise.all([first, second])
+  assert.equal(typed.length, 1, 'typed once')
+  assert.deepEqual(deferred.sort(), ['one', 'two'], 'both clicks are answered')
+  // The answered mark is on disk before the hub is told: a restart keeps it.
+  const saved = JSON.parse(fs.readFileSync(b.stateFile, 'utf8'))
+  assert.equal(saved.homes.h.question.briefing.answered, true)
+
+  // A restarted bridge is given the same Send again (its click was never acknowledged).
+  const again = standIn({ publish: async () => ({ v: 1 }) })
+  const typedAgain = []
+  again.b.deliver = async (_st, _info, _channel, text) => (typedAgain.push(text), { ok: true })
+  again.b.hub.workspaceAction = async () => sendOf()
+  again.b.hub.deferInteraction = async () => {}
+  again.st.question = saved.homes.h.question
+  await again.b.workspaceAction(sendClick('after-restart'))
+  assert.deepEqual(typedAgain, [])
 })

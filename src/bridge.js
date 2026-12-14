@@ -184,9 +184,10 @@ export class Bridge {
     this.activityRenewing = false
     this.activityChain = Promise.resolve()
     this.jobs = new JobReporter(null, { log: (m) => this.log(m) })
-    // null: not known yet, 'yes' or 'no' as this connection's hub showed. A Briefing answer taken, by page version and text, so a Send the hub re-gives is not typed twice.
+    // null: not known yet, 'yes' or 'no' as this connection's hub showed.
     this.briefingState = null
-    this.briefingTaken = new Map()
+    // A Briefing Send being typed, by page version, so a second one waits for it.
+    this.briefingSends = new Map()
     this.stopReadsReady = false
     this.stopReadPending = false
     // Thread metadata: the same probe (null, 'yes', 'no'), and what was set per thread.
@@ -1037,15 +1038,28 @@ export class Bridge {
     if (call.v && asked.v !== call.v) return
     const text = answerTurn({ task: call.task, data: asked.data })
     const key = `${channelId}:${item}:${asked.v}`
-    if (this.briefingTaken.get(key) !== text) {
-      const d = await this.deliver(st, info, channelId, text, [])
-      // deliver already said why in the thread; the page stays unsent.
-      if (d.ok === false && !d.held) return
-      this.briefingTaken.set(key, text)
-      if (this.briefingTaken.size > 200) this.briefingTaken.delete(this.briefingTaken.keys().next().value)
-      call.answered = true
-      this.markDirty()
+    // Another Send of this page is being typed: wait for it, then see whether it took.
+    while (this.briefingSends.has(key)) await this.briefingSends.get(key).catch(() => {})
+    // One Send per page version: typed once, then only acknowledged. The mark
+    // is saved before the hub is told, so a Send the hub gives again after a
+    // restart (its click was never acknowledged) is not typed a second time.
+    if (!call.answered) {
+      const typing = (async () => {
+        const d = await this.deliver(st, info, channelId, text, [])
+        // deliver already said why in the thread; the page stays unsent.
+        if (d.ok === false && !d.held) return
+        call.answered = true
+        this.markDirty()
+        this.saveState()
+      })()
+      this.briefingSends.set(key, typing)
+      try {
+        await typing
+      } finally {
+        this.briefingSends.delete(key)
+      }
     }
+    if (!call.answered) return
     await this.hub.deferInteraction(interaction).catch((e) => this.log(`could not answer a page's Send: ${e.message}`))
   }
 
