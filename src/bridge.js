@@ -56,12 +56,13 @@ import {
 } from './queue.js'
 import { COMMANDS, handleInteraction } from './commands.js'
 import { contextLimitOf } from './models.js'
+import { JobReporter, jobIdOf, newRunId } from './jobs.js'
 
 const HERDR_RETRY_MS = 5_000
 // What the bridge implements of the hub's bot protocol. Only what is here is
 // announced; the hub answers with the ones it knows, so an older hub simply
 // answers fewer (or has no /hub/hello at all) and the bridge keeps working.
-const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery']
+const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery', 'jobs', 'job-cancel', 'job-cancel-hook']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -90,6 +91,10 @@ const ACTIVITY_RENEW_MS = 5_000
 const QUEUE_RETRY_MS = 10_000
 const QUEUE_SLEEP_MS = 60_000
 const QUEUE_RECENT_MAX = 100
+// A stop request: after the escape key, how long to wait for the pane to
+// leave `working` before saying the run did not stop.
+const STOP_WAIT_MS = 6_000
+const STOP_POLL_MS = 250
 
 // Anything a hub's markdown could mistake for structure is removed from a
 // thread name before it goes into a prompt, so a thread cannot inject a second
@@ -173,6 +178,7 @@ export class Bridge {
     this.activitySeq = 0
     this.activityRenewing = false
     this.activityChain = Promise.resolve()
+    this.jobs = new JobReporter(null, { log: (m) => this.log(m) })
     this.dirty = false
     this.saveTimer = null
     this.commandsRegistered = false
@@ -218,6 +224,8 @@ export class Bridge {
         // answer of a turn that was already open to the thread that asked.
         currentChannelId: st.currentChannelId ?? null,
         lastChannelId: st.lastChannelId ?? null,
+        // The run's id at the hub, so a restart mid-turn goes on with the same card.
+        jobRun: st.jobRun ? { runId: st.jobRun.runId, channelId: st.jobRun.channelId } : null,
         question: st.question ?? null,
       }
     }
@@ -292,6 +300,8 @@ export class Bridge {
       this.scheduleReconnect()
     })
     this.hub.on('error', (e) => this.log(`gateway error: ${e.message}`))
+    this.hub.on('jobCancelRequested', () => this.readStopRequests())
+    this.jobs.hub = this.hub
     await this.hub.connect()
     this.reconnectDelay = 1000
     this.log(`gateway connected (bot ${this.hub.userId})`)
@@ -314,6 +324,7 @@ export class Bridge {
     this.hubCaps = { features: new Set(), activityEpoch: null }
     if (this.hub) this.hub.sendOnce = false
     this.stopActivity()
+    this.jobs.disable()
     let answer
     try {
       answer = await this.hub.hello(HELLO_FEATURES)
@@ -334,6 +345,10 @@ export class Bridge {
     if (this.hubCaps.features.has('activity-v1') && this.hubCaps.activityEpoch) this.startActivity()
     // The hub keeps the last queue it was told; this connection says every
     // list again, so what a restart lost is gone from the app too.
+    // Live jobs: the run and the workers as cards; with both stop features the
+    // owner's stop on a run is read here and mapped to /abort.
+    this.jobs.enable({ jobs: this.hubCaps.features.has('jobs'), cancel: this.hubCaps.features.has('job-cancel') && this.hubCaps.features.has('job-cancel-hook') })
+    this.readStopRequests()
     if (this.hubCaps.features.has('delivery')) await this.sweepQueues().catch((e) => this.logOnce('queue-sweep', `could not report the queue at connect (${e.message}); will report as it changes`))
   }
 
@@ -548,6 +563,9 @@ export class Bridge {
         savedSession: saved.session ?? null,
         currentChannelId: saved.currentChannelId ?? null,
         lastChannelId: saved.lastChannelId ?? null,
+        savedJobRun: saved.jobRun && typeof saved.jobRun.runId === 'string' ? saved.jobRun : null,
+        jobRun: null,
+        runGen: 0,
         turn: null,
         awaiting: null,
         pending: [],
@@ -760,6 +778,7 @@ export class Bridge {
       await this.flushDeliveryAcks()
       this.polled = true
       await this.flushQueueReports()
+      await this.syncJobs()
     } finally {
       this.polling = false
     }
@@ -910,6 +929,10 @@ export class Bridge {
         // while the previous turn was still open means that turn was
         // interrupted: it closes silently, with no footer, and the next
         // assistant entries belong to this prompt's conversation.
+        if (st.turn && st.jobRun) {
+          st.jobRun.outcome ??= { state: 'failed', error: 'Interrupted by a new message' }
+          st.runGen = (st.runGen ?? 0) + 1
+        }
         st.currentChannelId = this.channelFromPrompt(st, e.text)
         st.lastChannelId = st.currentChannelId
         if (st.awaiting?.channelId === st.currentChannelId) st.awaiting = null
@@ -983,6 +1006,16 @@ export class Bridge {
   async finish(st, e) {
     const turn = st.turn
     const target = turn?.channelId ?? st.lastChannelId ?? st.firstmateChannelId
+    // How the run ended, for its job card; a later prompt is a new run.
+    if (st.jobRun) {
+      st.jobRun.outcome ??=
+        e.stopReason === 'aborted'
+          ? { state: 'failed', error: 'Stopped' }
+          : e.stopReason === 'error'
+            ? { state: 'failed', error: String(e.errorMessage || 'The run ended with an error').slice(0, 500) }
+            : { state: 'done' }
+    }
+    st.runGen = (st.runGen ?? 0) + 1
     st.currentChannelId = null
     st.turn = null
     st.pendingTools.clear()
@@ -1795,6 +1828,8 @@ export class Bridge {
       st.turn = null
       st.currentChannelId = null
       st.awaiting = null
+      if (st.jobRun) st.jobRun.outcome ??= { state: 'failed', error: 'Stopped' }
+      st.runGen = (st.runGen ?? 0) + 1
     }
     const held = st.pending.filter((p) => p.channelId === channelId)
     st.pending = st.pending.filter((p) => p.channelId !== channelId)
@@ -1808,6 +1843,114 @@ export class Bridge {
     }
     const cleared = await this.clearQueue(st, channelId)
     return { cleared: [...held.map((p) => p.text), ...cleared.cleared] }
+  }
+
+  // ---- live jobs and the safe stop (jobs, job-cancel) -----------------------
+  //
+  // The open turn is one job card in its thread, with the run's id and a
+  // stop; each running worker is a card without one. The hub marks a card
+  // stalled by itself when the reports stop, and a refused or missing feature
+  // leaves all of this off.
+
+  // The run the open turn belongs to, kept across polls: a new run starts when
+  // the conversation changes or the last one ended (finish and an interrupt
+  // bump runGen). Only a conversation thread gets a card.
+  jobRunOf(st) {
+    // A stop is being confirmed: the run is held as it was until the hub has
+    // its answer, so a run that did not stop is never closed meanwhile.
+    if (st.jobHold && st.jobRun) return st.jobRun
+    const active = st.turn?.channelId ?? st.currentChannelId ?? st.awaiting?.channelId ?? null
+    if (st.jobRun && (!active || st.jobRun.channelId !== active || st.jobRun.gen !== (st.runGen ?? 0))) st.jobRun = null
+    if (!st.jobRun && active && st.channels.get(active)?.thread) {
+      const saved = st.savedJobRun
+      st.jobRun = { runId: saved && saved.channelId === active ? saved.runId : newRunId(), channelId: active, gen: st.runGen ?? 0, outcome: null }
+    }
+    st.savedJobRun = null
+    return st.jobRun
+  }
+
+  desiredJobs() {
+    const out = []
+    for (const st of this.homes.values()) {
+      const run = this.jobRunOf(st)
+      if (run) {
+        out.push({
+          key: `turn:${st.home.name}`,
+          thread: run.channelId,
+          id: 'turn',
+          label: 'Firstmate is working',
+          detail: st.lastActivity ? `Last step: ${st.lastActivity}` : null,
+          state: 'running',
+          runId: run.runId,
+          run,
+          cancellable: true,
+          ctx: st,
+        })
+      }
+      for (const w of st.workers.values()) {
+        const thread = st.lastConversationByChannel.get(w.channelId) ?? w.threadId
+        if (!thread) continue
+        out.push({
+          key: `worker:${st.home.name}:${w.id}`,
+          thread,
+          id: jobIdOf('worker', w.id),
+          label: [w.title ?? w.id, w.kind ? `(${w.kind})` : null].filter(Boolean).join(' '),
+          detail: [w.state, w.since ? `since ${w.since}` : null].filter(Boolean).join(' '),
+          // A held or paused worker is not making progress: the hub shows it as stalled.
+          state: w.state === 'paused' || w.state === 'blocked' ? 'stalled' : 'running',
+        })
+      }
+    }
+    return out
+  }
+
+  async syncJobs() {
+    if (!this.jobs.jobs) return
+    // A thread the bridge has not met yet (it was running before a restart) is
+    // looked up first: only a conversation thread gets a card.
+    for (const st of this.homes.values()) {
+      const active = st.turn?.channelId ?? st.currentChannelId ?? st.awaiting?.channelId ?? null
+      if (active && !st.channels.has(active)) await this.resolveChannel(st, active)
+    }
+    await this.jobs.sync(this.desiredJobs())
+    await this.jobs.reconcile()
+  }
+
+  readStopRequests() {
+    return this.jobs.readCancellations((rec) => this.stopJobRun(rec), (rec) => { if (rec.ctx) rec.ctx.jobHold = false }).catch((e) => this.log(`stop request error: ${e.message}`))
+  }
+
+  // The owner's stop on a run is /abort: the run is stopped, the queue cleared.
+  // It counts as stopped only once the pane has left `working`; a request, a
+  // read or a timeout never confirms it.
+  async stopJobRun(rec) {
+    const st = rec.ctx
+    if (!st) return { ok: false, error: 'This run is not active in the bridge' }
+    // /abort clears the run's state at once; if the pane does not stop, the run
+    // is still going and its card must say so, not be closed.
+    const before = { turn: st.turn, currentChannelId: st.currentChannelId, awaiting: st.awaiting, jobRun: st.jobRun, runGen: st.runGen }
+    st.jobHold = true
+    try {
+      await this.abortConversation(st, rec.thread)
+    } catch (e) {
+      return { ok: false, error: e.message }
+    }
+    const until = Date.now() + (this.stopWaitMs ?? STOP_WAIT_MS)
+    for (;;) {
+      let panes = null
+      try {
+        panes = await this.herdr?.paneList()
+      } catch {
+        panes = null
+      }
+      const pane = panes ? findFirstmatePane(panes, st.home.path) : null
+      if (pane && pane.agent_status !== 'working') return { ok: true }
+      if (Date.now() >= until) break
+      await new Promise((r) => setTimeout(r, STOP_POLL_MS))
+    }
+    Object.assign(st, before)
+    if (st.jobRun) st.jobRun.outcome = null
+    return { ok: false, error: 'firstmate was still working when the wait ended' }
   }
 
   // ---- the queue the hub shows (delivery) -----------------------------------

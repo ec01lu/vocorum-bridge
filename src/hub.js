@@ -99,6 +99,23 @@ export class VocorumHub extends EventEmitter {
     return this.restHub('PUT', '/hub/activity', body)
   }
 
+  // A job card in a thread (jobs): created by the first PUT, changed by each
+  // later one. With a run_id and `at` the owner may ask for it to stop.
+  async putJob(thread, id, body) {
+    return this.restHub('PUT', `/hub/jobs/${encodeURIComponent(thread)}/${encodeURIComponent(id)}`, body)
+  }
+
+  // The machine's unfinished jobs in every thread, for a bot that restarted.
+  async listJobs() {
+    return this.restHub('GET', '/hub/jobs')
+  }
+
+  // Stop requests the hub holds for this machine (job-cancel-hook): the wake
+  // event carries no authority, this read does.
+  async jobCancellations() {
+    return this.restHub('GET', '/hub/jobs/cancellations')
+  }
+
   // The machine's queue report for one thread (delivery): the whole list on
   // every change, under a seq that only grows.
   async reportQueue(thread, body) {
@@ -201,6 +218,8 @@ export class VocorumHub extends EventEmitter {
               this.emit('messageDelete', d)
             } else if (p.t === 'INTERACTION_CREATE') {
               this.emit('interactionCreate', d)
+            } else if (p.t === 'JOB_CANCEL_REQUESTED') {
+              this.emit('jobCancelRequested', d)
             }
           } else if (p.op === 9) {
             // Invalid session; report and stop.
