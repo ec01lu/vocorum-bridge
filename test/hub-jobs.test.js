@@ -110,6 +110,43 @@ test('a stop that did not stop the run says so, and the run keeps going', async 
   assert.equal(ended.run_id, job.run_id)
 })
 
+test('a stop that did not stop the run leaves the queue as it was', async (t) => {
+  if (needs(t)) return
+  fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${run.thread.id} #alpha]\na run with a queue`))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Queued behind me.', tool: {}, stopReason: 'toolUse' }))
+  const job = await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'running' && j.cancellable && !j.cancel), { what: 'the run' })
+  await waitFor(async () => (await env.owner.req('GET', `/client/overview`)).sessions?.find((s) => s.id === run.thread.id)?.sendChoice === true, { what: 'sendChoice' })
+  const queued = await env.owner.req('POST', `/client/channels/${run.thread.id}/messages`, { content: 'still wanted', delivery: 'queue' })
+  const queueOf = () => env.owner.req('GET', `/client/threads/${run.thread.id}/queue`)
+  await waitFor(async () => (await queueOf()).total === 1, { what: 'the queued item' })
+  pane().agent_status = 'working'
+  bridge.stopWaitMs = 700
+  try {
+    await cancel(run.thread.id, 'turn', job.run_id)
+    await waitFor(async () => {
+      const j = (await jobsOf(run.thread.id)).find((x) => x.id === 'turn' && x.run_id === job.run_id)
+      return j?.cancel?.state === 'failed'
+    }, { what: 'the refused stop' })
+  } finally {
+    bridge.stopWaitMs = undefined
+    pane().agent_status = 'idle'
+  }
+  // The run is still going, so its queue is untouched: still listed, still
+  // waiting, no "Removed from queue" and no removed outcome.
+  assert.equal((await queueOf()).total, 1)
+  const st = [...bridge.homes.values()][0]
+  assert.equal(st.queues.get(run.thread.id)?.length, 1)
+  const msgs = await env.messages(run.thread.id, 100)
+  assert.ok(!msgs.some((m) => m.content === '-# Removed from queue'))
+  assert.notEqual(msgs.find((m) => m.id === queued.id)?.delivery_outcome, 'removed')
+  // Clear it by hand and close the run.
+  const item = (await queueOf()).items[0]
+  await env.owner.req('POST', `/client/threads/${run.thread.id}/queue/actions`, { action: 'remove', item: item.id })
+  await waitFor(async () => (await queueOf()).total === 0, { what: 'the queue emptied' })
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Queue run done.' }))
+  await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'done' && j.run_id === job.run_id), { what: 'the run ends on its own' })
+})
+
 test('a worker is a card without a stop, running then done when it leaves', async (t) => {
   if (needs(t)) return
   const summaryFile = path.join(env.home, 'state', 'home-summary.json')

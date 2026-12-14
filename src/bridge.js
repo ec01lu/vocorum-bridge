@@ -1086,7 +1086,8 @@ export class Bridge {
 
   // An open turn, or a pane still working before the first entry appears.
   isBusy(st) {
-    if (st.turn || st.currentChannelId || st.awaiting) return true
+    // A stop being confirmed: what waits stays put until the pane has said whether the run ended.
+    if (st.turn || st.currentChannelId || st.awaiting || st.jobHold) return true
     const status = st.firstmatePane?.agent_status
     return status === 'working'
   }
@@ -2026,6 +2027,13 @@ export class Bridge {
 
   // /abort: stop the run, drop the queue and cancel pending UI, like prompt.ts abort.
   async abortConversation(st, channelId) {
+    await this.stopRun(st, channelId)
+    return this.dropWaiting(st, channelId)
+  }
+
+  // The run itself: the escape key and the run state reset. Nothing waiting is
+  // touched, so a stop that turns out not to have stopped the run costs nothing.
+  async stopRun(st, channelId) {
     if ((st.currentChannelId ?? st.awaiting?.channelId) === channelId) {
       if (!this.herdr || !st.firstmatePane) throw new Error('firstmate is not running in herdr right now')
       try {
@@ -2039,6 +2047,10 @@ export class Bridge {
       if (st.jobRun) st.jobRun.outcome ??= { state: 'failed', error: 'Stopped' }
       st.runGen = (st.runGen ?? 0) + 1
     }
+  }
+
+  // What waits behind the run: prompts held for their turn and the queue.
+  async dropWaiting(st, channelId) {
     const held = st.pending.filter((p) => p.channelId === channelId)
     st.pending = st.pending.filter((p) => p.channelId !== channelId)
     for (const item of held) {
@@ -2146,12 +2158,12 @@ export class Bridge {
   async stopJobRun(rec) {
     const st = rec.ctx
     if (!st) return { ok: false, error: 'This run is not active in the bridge' }
-    // /abort clears the run's state at once; if the pane does not stop, the run
-    // is still going and its card must say so, not be closed.
+    // The run's state is reset at once; if the pane does not stop, the run is
+    // still going: its card must say so, not be closed, and its queue stays.
     const before = { turn: st.turn, currentChannelId: st.currentChannelId, awaiting: st.awaiting, jobRun: st.jobRun, runGen: st.runGen }
     st.jobHold = true
     try {
-      await this.abortConversation(st, rec.thread)
+      await this.stopRun(st, rec.thread)
     } catch (e) {
       return { ok: false, error: e.message }
     }
@@ -2164,7 +2176,11 @@ export class Bridge {
         panes = null
       }
       const pane = panes ? findFirstmatePane(panes, st.home.path) : null
-      if (pane && pane.agent_status !== 'working') return { ok: true }
+      if (pane && pane.agent_status !== 'working') {
+        // The run is over: now, like /abort, what waited behind it goes.
+        await this.dropWaiting(st, rec.thread)
+        return { ok: true }
+      }
       if (Date.now() >= until) break
       await new Promise((r) => setTimeout(r, STOP_POLL_MS))
     }
