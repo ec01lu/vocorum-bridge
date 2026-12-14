@@ -1507,6 +1507,14 @@ export class Bridge {
           // Already typed: the message is taken, so the new revision gets the
           // answer saved then, and the prompt is not typed a second time.
           result = { outcome: prior.outcome, reason: prior.reason, sessionId: prior.sessionId }
+        } else {
+          for (const st of this.homes.values()) {
+            if (this.queuedItemFor(st, m.id)) {
+              this.markSeen(m.id)
+              result = { outcome: 'accepted', sessionId: st.sessionId ?? null }
+              break
+            }
+          }
         }
         result ??= await this.takeMessage(m)
       } finally {

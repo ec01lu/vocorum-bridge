@@ -614,6 +614,34 @@ test('an obligation copy of a message already queued keeps the queue order and i
   assert.deepEqual(acks.map((a) => [a.body.messageId, a.body.revision, a.body.outcome]), [['111', 0, 'accepted']])
 })
 
+test('after a restart, an obligation copy of a message still in the persisted queue does not queue it again', async () => {
+  const bridge = makeBridge()
+  const edits = []
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    sendMessage: async () => ({ id: 'new-ack' }),
+    reportQueue: async () => {},
+    editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
+  st.queues.set('222', [
+    { id: 'qa', text: 'a', messageId: '110', files: [], ackId: 'ack-a' },
+    { id: 'qm', text: 'm', messageId: '111', files: [], ackId: 'ack-m' },
+  ])
+  bridge.homes.set('h', st)
+  assert.equal(bridge.seen.has('111'), false)
+  assert.equal(bridge.plainTakes.has('111'), false)
+  await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'm', obligation: { id: 'ob-1', revision: 0 } })
+  assert.deepEqual(st.queues.get('222').map((i) => i.id), ['qa', 'qm'])
+  assert.deepEqual(edits, [])
+  assert.equal(bridge.herdr.prompts.length, 0)
+  assert.deepEqual(acks.map((a) => [a.body.messageId, a.body.revision, a.body.outcome]), [['111', 0, 'accepted']])
+})
+
 test('an obligation copy that arrives while the first plain take ends in a retry is not answered', async () => {
   const bridge = makeBridge()
   const acks = []
