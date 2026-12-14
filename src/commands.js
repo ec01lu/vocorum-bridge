@@ -262,6 +262,11 @@ export async function handleInteraction(bridge, interaction) {
       await bridge.queueAction(interaction)
       return
     }
+    // A Workspace page's Send (the Briefing of a needs-decision call).
+    if (customId.startsWith('ws:')) {
+      await bridge.workspaceAction(interaction)
+      return
+    }
     if (!customId.startsWith(VERBOSITY_PREFIX)) return
     const target = await requireThread(bridge, interaction)
     if (!target) return

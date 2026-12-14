@@ -57,12 +57,13 @@ import {
 import { COMMANDS, handleInteraction } from './commands.js'
 import { contextLimitOf } from './models.js'
 import { JobReporter, jobIdOf, newRunId } from './jobs.js'
+import { answerTurn, buildBriefing, readDecisions } from './briefing.js'
 
 const HERDR_RETRY_MS = 5_000
 // What the bridge implements of the hub's bot protocol. Only what is here is
 // announced; the hub answers with the ones it knows, so an older hub simply
 // answers fewer (or has no /hub/hello at all) and the bridge keeps working.
-const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery', 'jobs', 'job-cancel', 'job-cancel-hook']
+const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery', 'jobs', 'job-cancel', 'job-cancel-hook', 'workspace-briefing']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -91,6 +92,9 @@ const ACTIVITY_RENEW_MS = 5_000
 const QUEUE_RETRY_MS = 10_000
 const QUEUE_SLEEP_MS = 60_000
 const QUEUE_RECENT_MAX = 100
+// The Briefing page of a needs-decision call is one Workspace item per thread;
+// a new call is its next version.
+const BRIEFING_ITEM = 'status'
 // A stop request: after the escape key, how long to wait for the pane to
 // leave `working` before saying the run did not stop.
 const STOP_WAIT_MS = 6_000
@@ -179,6 +183,9 @@ export class Bridge {
     this.activityRenewing = false
     this.activityChain = Promise.resolve()
     this.jobs = new JobReporter(null, { log: (m) => this.log(m) })
+    // null: not known yet, 'yes' or 'no' as this connection's hub showed. A Briefing answer taken, by page version and text, so a Send the hub re-gives is not typed twice.
+    this.briefingState = null
+    this.briefingTaken = new Map()
     this.dirty = false
     this.saveTimer = null
     this.commandsRegistered = false
@@ -325,6 +332,9 @@ export class Bridge {
     if (this.hub) this.hub.sendOnce = false
     this.stopActivity()
     this.jobs.disable()
+    // A hub with no hello is older than the Briefing page too; one with a hello
+    // says so only by accepting the first page (docs/briefing.md).
+    this.briefingState = 'no'
     let answer
     try {
       answer = await this.hub.hello(HELLO_FEATURES)
@@ -338,6 +348,7 @@ export class Bridge {
     this.hubCaps.features = new Set(features)
     this.hubCaps.activityEpoch = typeof answer?.activityEpoch === 'string' ? answer.activityEpoch : null
     if (this.hub) this.hub.sendOnce = this.hubCaps.features.has('send-once')
+    this.briefingState = this.hubCaps.features.has('workspace-briefing') ? 'yes' : null
     const known = HELLO_FEATURES.filter((f) => this.hubCaps.features.has(f))
     this.log(`hub hello: ${known.join(', ') || 'none of the bridge features'}`)
     // A message re-given at the hello may carry an answer that was never sent.
@@ -831,13 +842,15 @@ export class Bridge {
   // `waiting`, not `busy`, and the thread should carry Kimaki's question line.
   async refreshWaiting(st) {
     const blocked = st.firstmatePane?.agent_status === 'blocked'
-    const statusKey = readHomeStatus(st.home.path)
+    const hold = readHomeHold(st.home.path)
+    const statusKey = hold?.key ?? null
     const key = blocked ? `pane:${st.firstmatePane?.pane_id ?? 'blocked'}` : statusKey
     if (!key) {
       if (st.waiting) {
         st.waiting = null
         this.markDirty()
         this.activityChanged()
+        await this.closeCall(st)
       }
       return
     }
@@ -847,6 +860,20 @@ export class Bridge {
       return
     }
     const channelId = st.currentChannelId ?? st.lastChannelId ?? st.firstmateChannelId
+    // A needs-decision call is the hub's Briefing page when the hub has one:
+    // answered in place, sent back as one turn. Where it cannot be (an older
+    // hub, a channel that is not a thread, a page the hub refuses) the plain
+    // Question line below says the same thing.
+    if (!blocked && hold?.state === 'needs-decision') {
+      const call = await this.publishCall(st, channelId, hold)
+      if (call) {
+        st.waiting = { key, channelId }
+        this.activityChanged()
+        st.question = { key, channelId, messageId: null, at: Date.now(), briefing: call }
+        this.markDirty()
+        return
+      }
+    }
     const who = this.ownerId ? ` <@${this.ownerId}>` : ''
     const reason = key.startsWith('pane:')
       ? 'firstmate is waiting for an answer in its pane'
@@ -857,6 +884,79 @@ export class Bridge {
     this.activityChanged()
     st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }
     this.markDirty()
+  }
+
+  // ---- needs-decision as a Briefing (workspace-briefing) --------------------
+
+  // Publish the call as the thread's Briefing page. Null means "say it as the
+  // Question line": no Briefing here, or the hub did not take this one.
+  async publishCall(st, channelId, hold) {
+    if (!this.hub || this.briefingState === 'no' || !channelId) return null
+    const info = await this.resolveChannel(st, channelId)
+    if (!info?.thread) return null
+    const decisions = readDecisions(st.home.path, hold.task)
+    const briefing = buildBriefing({ task: hold.task, body: hold.body, decisions, at: hold.at })
+    try {
+      const page = await this.hub.publishBriefing(channelId, BRIEFING_ITEM, briefing)
+      this.briefingState = 'yes'
+      return { item: BRIEFING_ITEM, v: Number(page?.v) || null, task: hold.task, id: briefing.id, decisions: decisions.length, answered: false }
+    } catch (e) {
+      // "x-ws-kind must be one of html, doc, site": a hub before the Briefing.
+      // 404 "Not found": no such workspace route at all.
+      if ((e.status === 400 && /x-ws-kind/i.test(e.message)) || (e.status === 404 && !/unknown thread/i.test(e.message))) {
+        this.briefingState = 'no'
+        this.logOnce('briefing-unsupported', 'the hub has no Briefing page; needs-decision calls stay as the Question line')
+      } else {
+        this.logOnce('briefing-failed', `could not publish the Briefing (${e.message}); using the Question line`)
+      }
+      return null
+    }
+  }
+
+  // The decision is gone (answered elsewhere, or the status moved on): a page
+  // nobody answered is closed so it does not wait for an answer that no longer
+  // matters. One that was answered stays, as the record.
+  async closeCall(st) {
+    const call = st.question?.briefing
+    if (!call || call.answered) return
+    st.question.briefing = null
+    this.markDirty()
+    await this.hub?.closeWorkspaceItem(st.question.channelId, call.item).catch((e) => this.logOnce('briefing-close', `could not close the Briefing (${e.message})`))
+  }
+
+  // A page's Send, clicked to this bot as `ws:<item>:<v>:<action>`: read what it
+  // asked and type it as one turn into the firstmate session, in the thread the
+  // page is in. Acknowledged only once the turn is typed (or held for its turn),
+  // so the hub keeps the answers only when firstmate has them and a refused one
+  // can be sent again.
+  async workspaceAction(interaction) {
+    const [, item, , action] = String(interaction.data?.custom_id ?? '').split(':')
+    const target = await this.commandTarget(interaction)
+    if (!target || target.error) return
+    const { st, info, channelId } = target
+    const call = st.question?.briefing
+    // Not a page this bridge published: leave it alone.
+    if (!call || call.item !== item || !action) return
+    let asked
+    try {
+      asked = await this.hub.workspaceAction(channelId, action)
+    } catch (e) {
+      this.log(`could not read a page's answers (${e.message})`)
+      return
+    }
+    if (asked?.name !== 'briefing' || asked.item !== item) return
+    const text = answerTurn({ task: call.task, data: asked.data })
+    const key = `${channelId}:${item}:${asked.v}`
+    if (this.briefingTaken.get(key) !== text) {
+      const d = await this.deliver(st, info, channelId, text, [])
+      // deliver already said why in the thread; the page stays unsent.
+      if (d.ok === false && !d.held) return
+      this.briefingTaken.set(key, text)
+      if (this.briefingTaken.size > 200) this.briefingTaken.delete(this.briefingTaken.keys().next().value)
+      call.answered = true
+      this.markDirty()
+    }
+    await this.hub.deferInteraction(interaction).catch((e) => this.log(`could not answer a page's Send: ${e.message}`))
   }
 
   // A bridge restarted mid-turn has no user entry to read (the reader starts at
@@ -2452,8 +2552,10 @@ function newerId(a, b) {
 
 // The newest firstmate status line of a home that needs the captain. A task
 // status is a file of `state` lines; only a fresh `blocked`/`needs-decision`
-// hold is a question, and it reads as one in the thread.
-export function readHomeStatus(homePath, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+// hold is a question, and it reads as one in the thread. `key` is the line the
+// Question shows, `task` the status file's name (the report's folder), `at`
+// when the hold was written when its line says so.
+export function readHomeHold(homePath, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
   const dir = path.join(homePath, 'state')
   let files = []
   try {
@@ -2479,12 +2581,24 @@ export function readHomeStatus(homePath, { now = Date.now(), maxAgeMs = 24 * 60 
       .filter(Boolean)
       .at(-1)
     if (!line) continue
-    const hold = /^(blocked|needs-decision)\b\s*(?:\[[^\]]*\])?\s*:?\s*(.*)$/i.exec(line)
+    const hold = /^(blocked|needs-decision)\b((?:\s*\[[^\]]*\])*)\s*:?\s*(.*)$/i.exec(line)
     if (!hold) return null
-    const body = hold[2].trim()
-    return `status: the home needs a decision${body ? `: ${body.slice(0, 200)}` : ''}`
+    const body = hold[3].trim()
+    const stamp = /\[at=(\d{9,13})\]/.exec(hold[2])
+    const seconds = stamp ? Number(stamp[1]) : null
+    return {
+      state: hold[1].toLowerCase(),
+      task: f.replace(/\.status$/, ''),
+      body: body.slice(0, 600),
+      at: seconds ? (seconds < 1e11 ? seconds * 1000 : seconds) : null,
+      key: `status: the home needs a decision${body ? `: ${body.slice(0, 200)}` : ''}`,
+    }
   }
   return null
+}
+
+export function readHomeStatus(homePath, opts) {
+  return readHomeHold(homePath, opts)?.key ?? null
 }
 
 // ---- home summary (schema fm-secondmate-home-summary.v1) -------------------

@@ -46,8 +46,8 @@ export class VocorumHub extends EventEmitter {
     this.sendOnce = false
   }
 
-  async rest(method, path, body, { root = false } = {}) {
-    const headers = { authorization: `Bot ${this.token}` }
+  async rest(method, path, body, { root = false, headers: extra = {} } = {}) {
+    const headers = { authorization: `Bot ${this.token}`, ...extra }
     const init = { method, headers }
     if (body !== undefined) {
       headers['content-type'] = 'application/json'
@@ -76,8 +76,8 @@ export class VocorumHub extends EventEmitter {
 
   // A machine's own route (the bot protocol): /hub/* sits at the root, not
   // under Discord's /api/v10.
-  async restHub(method, path, body) {
-    return this.rest(method, path, body, { root: true })
+  async restHub(method, path, body, headers) {
+    return this.rest(method, path, body, { root: true, headers })
   }
 
   // Announce what this bot implements for the current gateway connection.
@@ -103,6 +103,27 @@ export class VocorumHub extends EventEmitter {
   // later one. With a run_id and `at` the owner may ask for it to stop.
   async putJob(thread, id, body) {
     return this.restHub('PUT', `/hub/jobs/${encodeURIComponent(thread)}/${encodeURIComponent(id)}`, body)
+  }
+
+  // A Briefing page in a thread (workspace-briefing): the hub checks the JSON,
+  // draws it, and with `show` posts one card that asks the person to look. A
+  // version of the same item id replaces the last. The hello does not list this
+  // feature; a hub without it answers 400 "x-ws-kind must be one of ...".
+  async publishBriefing(thread, item, briefing, { show = true } = {}) {
+    return this.restHub('PUT', `/hub/workspace/${encodeURIComponent(thread)}/items/${encodeURIComponent(item)}`, briefing, {
+      'x-ws-kind': 'briefing',
+      ...(show ? { 'x-ws-show': '1' } : {}),
+    })
+  }
+
+  // What a page's Send asked: the answers behind a `ws:<item>:<v>:<action>` click.
+  async workspaceAction(thread, action) {
+    return this.restHub('GET', `/hub/workspace/${encodeURIComponent(thread)}/actions/${encodeURIComponent(action)}`)
+  }
+
+  // Close an item and remove its files.
+  async closeWorkspaceItem(thread, item) {
+    return this.restHub('DELETE', `/hub/workspace/${encodeURIComponent(thread)}/items/${encodeURIComponent(item)}`)
   }
 
   // The machine's unfinished jobs in every thread, for a bot that restarted.
