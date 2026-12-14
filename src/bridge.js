@@ -1879,9 +1879,9 @@ export class Bridge {
 
   // Kimaki's queue ack: a reply to the message with its position, and the
   // "Queued message sent" reply when it starts.
-  async enqueue(st, channelId, { text, messageId, files = [], ackReplyTo = null }) {
+  async enqueue(st, channelId, { text, messageId, files = [], ackReplyTo = null, command = null }) {
     const q = this.queueOf(st, channelId)
-    const item = { id: newItemId(q, messageId ?? 'q'), text, messageId, files, ackId: null, at: Date.now() }
+    const item = { id: newItemId(q, messageId ?? 'q'), text, messageId, files, ackId: null, at: Date.now(), ...(command && { command }) }
     // A thread that merges by itself folds a new message into the one before it.
     const joins = this.qs(st).mergeAuto.get(channelId) === true && q.length > 0 && !q.at(-1).undelivered
     q.push(item)
@@ -2268,11 +2268,12 @@ export class Bridge {
   }
 
   recordItemLeft(st, channelId, item, outcome) {
-    this.recordLeft(st, channelId, { id: item.id, ...(item.messageId && { messageId: item.messageId }), outcome })
+    // A command's message is the bot's own echo: the hub has no message of the person to mark.
+    this.recordLeft(st, channelId, { id: item.id, ...(item.messageId && !item.command && { messageId: item.messageId }), outcome })
     for (const part of item.parts ?? []) {
       this.recordLeft(st, channelId, {
         id: part.id,
-        ...(part.messageId && { messageId: part.messageId }),
+        ...(part.messageId && !part.command && { messageId: part.messageId }),
         outcome,
         ...(outcome === 'delivered' && { mergedInto: item.id }),
       })

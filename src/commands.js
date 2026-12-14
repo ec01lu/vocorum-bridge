@@ -124,15 +124,19 @@ async function queueCommand(bridge, interaction, target) {
   }
   const username = interaction.member?.user?.username ?? interaction.user?.username ?? 'user'
   // The visible reply stands in for the user message: the ack points at it.
-  await bridge.hub.respondInteraction(interaction, formatEcho({ username, text }))
-  const replyId = (await bridge.hub.getMessages(channelId, { limit: 1 }))?.[0]?.id ?? null
+  const echo = formatEcho({ username, text })
+  await bridge.hub.respondInteraction(interaction, echo)
+  // The echo itself, not whatever message is newest by now.
+  const recent = (await bridge.hub.getMessages(channelId, { limit: 10 })) ?? []
+  const replyId = recent.find((m) => m.author?.bot && m.content === echo)?.id ?? null
   // On an idle thread Kimaki runs the prompt at once, with no queue acks.
   if (!bridge.isBusy(st) && bridge.queueOf(st, channelId).length === 0) {
     const info = await bridge.resolveChannel(st, channelId)
     if (info) await bridge.deliver(st, info, channelId, text, [], replyId)
     return
   }
-  await bridge.enqueue(st, channelId, { text, messageId: replyId, ackReplyTo: replyId })
+  // `command`: the hub lists it as what the person asked, not as the bot's echo.
+  await bridge.enqueue(st, channelId, { text, messageId: replyId, ackReplyTo: replyId, command: username })
 }
 
 async function clearQueueCommand(bridge, interaction, target) {

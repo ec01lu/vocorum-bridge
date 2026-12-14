@@ -229,6 +229,30 @@ test('a message sent as fork while a run is going gets its receipt when its prom
   await waitFor(async () => (await env.messages(forked.id)).some((x) => x.content === 'Held fork answered.'), { what: 'the fork answer' })
 })
 
+test('a message queued by /queue is listed as what the person asked, not as the bot\'s own echo', async (t) => {
+  if (needs(t)) return
+  fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for the command`))
+  fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Command run.', tool: {}, stopReason: 'toolUse' }))
+  await waitFor(async () => (await env.messages(thread().id)).some((m) => m.content === 'Command run.'), { what: 'the run' })
+  await env.owner.req('POST', '/client/commands', { channelId: thread().id, name: 'queue', options: [{ name: 'message', type: 3, value: 'queued from a command' }] })
+  const list = await waitFor(async () => {
+    const l = await queueOf(thread().id)
+    return l.total === 1 ? l : null
+  }, { what: 'the command item' })
+  const echo = (await env.messages(thread().id)).find((m) => m.content === '-# » **owner:** queued from a command')
+  assert.ok(echo, 'the command is echoed in the thread')
+  const item = list.items[0]
+  assert.notEqual(item.messageId, echo.id, 'the item is not the echo message')
+  assert.equal(item.messageId ?? null, null)
+  assert.equal(item.from?.kind, 'person')
+  assert.equal(item.from?.name, 'owner')
+  assert.equal(item.text, 'queued from a command')
+  assert.equal((await act(thread().id, 'remove', item.id)).result, 'done')
+  await waitFor(async () => (await queueOf(thread().id)).total === 0, { what: 'an empty list' })
+  env.finishTurn('Command run done.')
+  await sleep(300)
+})
+
 test('the Kimaki-style `. queue` suffix still queues, and the hub lists it too', async (t) => {
   if (needs(t)) return
   fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${thread().id} #alpha]\nrun for the suffix`))
