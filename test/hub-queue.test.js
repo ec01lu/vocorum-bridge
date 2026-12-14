@@ -431,3 +431,66 @@ test('the hub is told the queue waits while the firstmate pane is away, and when
   await b.flushQueueReports()
   assert.equal(calls.report.at(-1).body.sleep, null)
 })
+
+test('an outcome recorded while a report is in flight goes in the next report, and empties the hub\'s list', async () => {
+  const { b, st, calls } = standIn()
+  b.polled = true
+  let release
+  const gate = new Promise((r) => (release = r))
+  const reports = []
+  let hold = false
+  b.hub.reportQueue = async (thread, body) => {
+    reports.push(body)
+    if (hold) {
+      hold = false
+      await gate
+    }
+  }
+  await b.enqueue(st, '2', { text: 'one', messageId: '10', ackReplyTo: '10' })
+  await b.enqueue(st, '2', { text: 'two', messageId: '11', ackReplyTo: '11' })
+  await b.flushQueueReports()
+  reports.length = 0
+  hold = true
+  // An earlier outcome is waiting to be said, so the report in flight carries a list already.
+  b.recordLeft(st, '2', { id: 'old-0', messageId: '9', outcome: 'removed' })
+  await b.enqueue(st, '2', { text: 'three', messageId: '12', ackReplyTo: '12' })
+  const flight = b.flushQueueReports()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(reports.length, 1)
+  // Both queued messages are removed while that report is on its way.
+  const q = st.queues.get('2')
+  for (const item of [...q]) {
+    q.splice(q.indexOf(item), 1)
+    b.recordItemLeft(st, '2', item, 'removed')
+    b.queueChanged(st, '2')
+  }
+  release()
+  await flight
+  await b.flushQueueReports()
+  const left = reports.flatMap((r) => r.left.map((e) => e.messageId))
+  assert.deepEqual([...new Set(left)].sort(), ['10', '11', '12', '9'], 'every outcome reached the hub')
+  assert.deepEqual(reports.at(-1).items, [], 'the last report is the empty list')
+  assert.deepEqual(b.qs(st).left.get('2') ?? [], [])
+})
+
+test('an outcome recorded while the hub was away is said again at connect', async () => {
+  const { b, st } = standIn()
+  b.polled = true
+  const sweeps = []
+  let fail = true
+  b.hub.sweepQueues = async (threads) => {
+    sweeps.push(threads)
+    if (fail) throw new Error('hub unreachable')
+    return { threads: threads.length, emptied: 0, refused: [] }
+  }
+  // The item was removed (no list left), and its outcome never reached the hub.
+  b.recordLeft(st, '2', { id: 'q1-0', messageId: '10', outcome: 'removed' })
+  st.queues.set('2', [])
+  await assert.rejects(() => b.sweepQueues(), /unreachable/)
+  assert.deepEqual(sweeps[0].map((t) => [t.thread, t.left.map((e) => e.messageId)]), [['2', ['10']]])
+  assert.equal(b.qs(st).left.get('2')?.length, 1, 'not forgotten until the hub took it')
+  fail = false
+  await b.sweepQueues()
+  assert.deepEqual(sweeps[1][0].left.map((e) => e.messageId), ['10'])
+  assert.equal(b.qs(st).left.get('2')?.length ?? 0, 0)
+})

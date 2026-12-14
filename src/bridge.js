@@ -2311,7 +2311,7 @@ export class Bridge {
     for (const st of this.homes.values()) {
       const qs = this.qs(st)
       for (const [channelId, q] of st.queues) {
-        if (!q.length && !qs.reported.has(channelId)) continue
+        if (!q.length && !qs.reported.has(channelId) && !qs.left.get(channelId)?.length) continue
         const until = qs.sleepUntil.get(channelId)
         const renew = this.queueSleepReason(st, q) && until && until - Date.now() < 15_000
         if (renew || qs.sig.get(channelId) !== this.queueSignature(st, channelId, q)) qs.dirty.add(channelId)
@@ -2334,7 +2334,10 @@ export class Bridge {
   async reportQueueOf(st, channelId) {
     const qs = this.qs(st)
     const q = this.queueOf(st, channelId)
-    const left = qs.left.get(channelId) ?? []
+    // A copy: an outcome recorded while the report is on its way must not be
+    // counted as sent (the list it came from is the one recordLeft goes on filling).
+    const left = [...(qs.left.get(channelId) ?? [])]
+    const sentItems = q.length
     qs.dirty.delete(channelId)
     // Nothing to say: no list, no outcome, nothing reported before, no setting.
     if (!q.length && !left.length && !qs.reported.has(channelId) && !st.mergeAuto.has(channelId)) return
@@ -2348,7 +2351,7 @@ export class Bridge {
         // Not a thread of this machine, or a list the hub will not take: asking
         // again changes nothing until the list changes.
         this.logOnce(`queue-${channelId}`, `the hub did not take the queue of ${channelId} (${e.message})`)
-        qs.left.delete(channelId)
+        this.forgetLeft(qs, channelId, left)
         qs.sig.set(channelId, sig)
         return
       }
@@ -2358,18 +2361,25 @@ export class Bridge {
       return
     }
     qs.retryAt.delete(channelId)
-    const rest = (qs.left.get(channelId) ?? []).slice(left.length)
-    if (rest.length) qs.left.set(channelId, rest)
-    else qs.left.delete(channelId)
+    this.forgetLeft(qs, channelId, left)
     qs.sig.set(channelId, sig)
     if (sleep) qs.sleepUntil.set(channelId, sleep.until)
     else qs.sleepUntil.delete(channelId)
-    if (q.length) qs.reported.add(channelId)
+    // What the hub holds is the list as sent; a change since is a later report.
+    if (sentItems) qs.reported.add(channelId)
     else qs.reported.delete(channelId)
   }
 
+  // The outcomes the hub has now are forgotten; those recorded since stay.
+  forgetLeft(qs, channelId, sent) {
+    const rest = (qs.left.get(channelId) ?? []).filter((entry) => !sent.includes(entry))
+    if (rest.length) qs.left.set(channelId, rest)
+    else qs.left.delete(channelId)
+  }
+
   // At connect, every thread that has a list: the hub forgets what it was told
-  // before, so a queue a restart lost leaves the app too.
+  // before, so a queue a restart lost leaves the app too. An outcome that has
+  // not reached the hub yet goes with it, also for a thread with no list left.
   async sweepQueues() {
     this.queueChain = (this.queueChain ?? Promise.resolve()).catch(() => {}).then(async () => {
       const entries = []
@@ -2378,12 +2388,14 @@ export class Bridge {
         qs.sig.clear()
         qs.reported.clear()
         qs.dirty.clear()
-        qs.left.clear()
         qs.sleepUntil.clear()
-        for (const [channelId, q] of st.queues) {
-          if (!q.length && !st.mergeAuto.has(channelId)) continue
+        const threads = new Set([...st.queues.keys(), ...qs.left.keys()])
+        for (const channelId of threads) {
+          const q = st.queues.get(channelId) ?? []
+          const left = [...(qs.left.get(channelId) ?? [])]
+          if (!q.length && !left.length && !st.mergeAuto.has(channelId)) continue
           const sleep = this.queueSleepOf(st, channelId, q)
-          entries.push({ st, channelId, q, sleep, report: queueReport({ seq: this.nextQueueSeq(), items: q, left: [], sleep, mergeAuto: st.mergeAuto.get(channelId) }) })
+          entries.push({ st, channelId, q, left, sleep, report: queueReport({ seq: this.nextQueueSeq(), items: q, left, sleep, mergeAuto: st.mergeAuto.get(channelId) }) })
         }
       }
       const res = await this.hub.sweepQueues(entries.map((e) => ({ thread: e.channelId, ...e.report })))
@@ -2391,6 +2403,7 @@ export class Bridge {
       for (const r of res?.refused ?? []) this.logOnce(`queue-${r.thread}`, `the hub did not take the queue of ${r.thread} (${r.message})`)
       for (const e of entries) {
         const qs = this.qs(e.st)
+        this.forgetLeft(qs, e.channelId, e.left)
         qs.sig.set(e.channelId, this.queueSignature(e.st, e.channelId, e.q))
         if (refused.has(e.channelId)) continue
         if (e.q.length) qs.reported.add(e.channelId)
