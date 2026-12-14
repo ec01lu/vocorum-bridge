@@ -1451,11 +1451,10 @@ export class Bridge {
     return null
   }
 
-  // A copy of the message still waiting for its turn, held or queued.
-  waitsForTurn(messageId) {
+  // A copy of the message held in memory for its turn.
+  isHeld(messageId) {
     for (const st of this.homes.values()) {
       if (st.pending.some((item) => item.messageId === messageId)) return true
-      if (this.queuedItemFor(st, messageId)) return true
     }
     return false
   }
@@ -1467,16 +1466,13 @@ export class Bridge {
     return null
   }
 
-  // A newer revision replaces every waiting copy of the same message, so the
-  // prompt runs once and no stale revision is typed first. A queued copy was
-  // already answered accepted when it was queued; its ack line is withdrawn.
-  async dropWaitingCopies(messageId) {
+  // A newer revision replaces a held copy of the same message, so the prompt
+  // runs once and no stale revision is typed first. A queued copy stays where
+  // it is: it was already accepted into the queue.
+  dropHeldCopies(messageId) {
     if (!messageId) return
     for (const st of this.homes.values()) {
       st.pending = st.pending.filter((item) => item.messageId !== messageId)
-      for (let hit = this.queuedItemFor(st, messageId); hit; hit = this.queuedItemFor(st, messageId)) {
-        await this.takeQueued(st, hit)
-      }
     }
     this.markDirty()
   }
@@ -1504,10 +1500,8 @@ export class Bridge {
       this.inFlight.add(key)
       try {
         const prior = this.receiptForMessage(m.id)
-        if (this.waitsForTurn(m.id)) {
-          // A newer revision is a fenced replacement: a copy still waiting (held
-          // or queued) is replaced, and the message is taken again once.
-          await this.dropWaitingCopies(m.id)
+        if (this.isHeld(m.id)) {
+          this.dropHeldCopies(m.id)
           this.seen.delete(m.id)
         } else if (prior && (this.deliveryReceipts.has(key) || this.heldObligation(key))) {
           // Already typed: the message is taken, so the new revision gets the
@@ -1543,7 +1537,7 @@ export class Bridge {
       // Taken with no obligation: the answer is how that take went, and
       // accepted when the bridge has it (docs/delivery.md, "The bot").
       const earlier = await this.plainTakes.get(m.id)
-      if (earlier && earlier.outcome !== 'accepted' && earlier.outcome !== 'held' && earlier.outcome !== 'retry') {
+      if (earlier && earlier.outcome !== 'accepted' && earlier.outcome !== 'held') {
         return { outcome: earlier.outcome, reason: earlier.reason, sessionId: earlier.sessionId }
       }
       return { outcome: 'accepted', sessionId: earlier?.sessionId ?? null }
