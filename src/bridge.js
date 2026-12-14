@@ -1003,6 +1003,7 @@ export class Bridge {
       return
     }
     if (asked?.name !== 'briefing' || asked.item !== item) return
+    if (call.v && asked.v !== call.v) return
     const text = answerTurn({ task: call.task, data: asked.data })
     const key = `${channelId}:${item}:${asked.v}`
     if (this.briefingTaken.get(key) !== text) {
@@ -1843,7 +1844,9 @@ export class Bridge {
       return
     }
     const d = await this.deliver(st, info, channelId, item.text, item.files, replyTo)
-    if (d.ok === false && !d.held) {
+    if (d.ok === false && !d.held && !this.reportsQueue()) {
+      this.recordItemLeft(st, channelId, item, 'dropped')
+    } else if (d.ok === false && !d.held) {
       // Kept, not lost: the hub shows it as undelivered and a retry can send it.
       item.undelivered = this.reasonText(d.reason)?.slice(0, 80) || 'not delivered'
       q.splice(Math.min(at, q.length), 0, item)

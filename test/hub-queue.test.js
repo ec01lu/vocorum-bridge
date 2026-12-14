@@ -340,6 +340,26 @@ test('a queue action on an item that has left answers started or gone, never an 
   assert.deepEqual(calls.answers.map((a) => a.data), [{ outcome: 'started' }, { outcome: 'gone' }, { outcome: 'gone' }])
 })
 
+test('an item that could not be typed is dropped without delivery, and kept with it', async () => {
+  for (const feature of [false, true]) {
+    const { b, st } = standIn()
+    if (!feature) b.hubCaps = { features: new Set(), activityEpoch: null }
+    st.turn = null
+    st.currentChannelId = null
+    st.firstmatePane = { pane_id: 'p1', agent_status: 'idle' }
+    b.deliver = async () => ({ ok: false, reason: 'unsent text in the pane' })
+    await b.enqueue(st, '2', { text: 'later', messageId: '10', ackReplyTo: '10' })
+    await b.deliverNextQueued(st, '2')
+    const q = st.queues.get('2')
+    if (feature) {
+      assert.equal(q.length, 1)
+      assert.match(q[0].undelivered, /unsent text/)
+    } else {
+      assert.equal(q.length, 0)
+    }
+  }
+})
+
 test('the hub is told the queue waits while the firstmate pane is away, and when it is back', async () => {
   const { b, st, calls } = standIn()
   b.polled = true

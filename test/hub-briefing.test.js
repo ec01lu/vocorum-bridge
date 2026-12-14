@@ -206,6 +206,39 @@ function standIn({ publish }) {
   return { b, st, posts, home }
 }
 
+test('a Send from an older page version is not typed as the current call\'s answer', async () => {
+  const { b, st } = standIn({ publish: async () => ({ v: 2 }) })
+  const typed = []
+  b.deliver = async (_st, _info, _channel, text) => {
+    typed.push(text)
+    return { ok: true }
+  }
+  const deferred = []
+  b.hub.workspaceAction = async () => ({
+    name: 'briefing',
+    item: 'status',
+    v: 1,
+    data: { answers: [{ id: 'call', state: 'answered', answer: 'ship it' }] },
+  })
+  b.hub.deferInteraction = async (i) => deferred.push(i.id)
+  st.question = { channelId: '2', briefing: { item: 'status', v: 2, task: 'call-b', answered: false } }
+  const interaction = (id) => ({ id, channel_id: '2', data: { custom_id: 'ws:status:1:send' }, member: { user: { id: '9' } } })
+  await b.workspaceAction(interaction('old'))
+  assert.deepEqual(typed, [])
+  assert.equal(st.question.briefing.answered, false)
+
+  b.hub.workspaceAction = async () => ({
+    name: 'briefing',
+    item: 'status',
+    v: 2,
+    data: { answers: [{ id: 'call', state: 'answered', answer: 'ship it' }] },
+  })
+  await b.workspaceAction(interaction('current'))
+  assert.equal(typed.length, 1)
+  assert.match(typed[0], /^About call-b: /)
+  assert.equal(st.question.briefing.answered, true)
+})
+
 test('a hub before the Briefing is asked once, then the Question line says the same thing', async () => {
   let calls = 0
   const { b, st, posts, home } = standIn({
