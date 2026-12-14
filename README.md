@@ -37,6 +37,7 @@ bin/start.sh                                     # or bin/launch.sh for the app 
 | Owner message in a channel | Opens a **thread named after the message** (as Kimaki does), then delivers the prompt to the home's live firstmate Pi session through Herdr `agent.prompt`, prefixed with the channel, thread, project and folder. A message in an existing thread steers: a busy run is interrupted with `esc` first |
 | Half-typed draft in firstmate's pane | The message is refused with Kimaki's `-# ✗ …` line; nothing is typed over unsent text |
 | Replies | Read from the Pi session file and posted as Kimaki's lines: the per-thread banner, one message per model step, `-# ┣ bash _…_` / `◼︎ edit *f* (+1-2)` tool lines, `⨯` failures, `-# ✗` errors, and the `-# *12s ⋅ 31% ⋅ model*` footer so Overview shows busy/done. Lines are silent (no pings, no link previews); the footer notifies. Typing pulses every 7 s while a run is open and stops while firstmate waits |
+| Activity | A hub that offers `activity-v1` gets a complete set every 10 s: which thread is running, which waits for an answer and which has running workers, with the turn's start time. The Overview working state and the run clock stop depending on footer parsing; an older hub keeps the footer-only state |
 | Delivered messages | A hub that asks (`delivery-v1`) gets one answer per person message: `accepted` when firstmate has it (typed, queued or held for its turn), `undelivered` with a one-line reason when it does not (read-only channel, unsent draft in the pane, no permission). The receipt is saved before it is sent, so a restart answers again instead of running the message twice, and a lost answer is retried |
 | Waiting on the owner | A blocked firstmate pane, or a fresh `blocked`/`needs-decision` status line, posts Kimaki's `-# **Question:** … <@owner>` line so Overview shows waiting instead of busy |
 | Bursts and restarts | Several conversations at once are answered one at a time, each in its own thread. The session read position and the queue are saved, so an answer or a queued prompt written while the bridge was down still arrives |
@@ -57,11 +58,13 @@ Every message the bridge posts carries a `nonce` with `enforce_nonce`, so a send
 
 When the hub offers `delivery-v1`, a person's message that arrives with an `obligation` is answered through `POST /hub/delivery/{id}/ack` with the outcome above. The bridge keeps the last 500 receipts in its state file.
 
+When it offers `activity-v1`, the hello answer carries an `activityEpoch` and the bridge renews its activity set through `PUT /hub/activity` every 10 s until the connection closes. A refused epoch (409) is answered with a fresh hello, not a loop of rejected reports.
+
 ### Where it cannot match, and says so
 
 | Native Kimaki behaviour | Here |
 |---|---|
-| Elapsed run clock in Overview | The hub reads it from Kimaki's own recorder journal and database; the bridge cannot write those, so the state shows without the counter |
+| Elapsed run clock in Overview | The turn's real start goes with the activity report where the hub takes it (`activity-v1`); on an older hub the state shows without the counter |
 | One session per thread, `/resume`, `/fork`, `/fork-subagent`, `/new-session` | firstmate has one live session per home; threads route turns to it, serialised |
 | Voice message transcription | an audio file arrives as a file path |
 | `!command` runs in the session shell | no user-shell channel over Herdr; the text goes to firstmate |

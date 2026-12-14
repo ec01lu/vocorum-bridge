@@ -33,6 +33,7 @@ before(async () => {
         const known = ['send-once', 'delivery-v1', 'activity-v1'].filter((f) => body.features.includes(f))
         return send(200, { features: known, limits: { message: null }, activityEpoch: known.includes('activity-v1') ? 'epoch-1' : undefined })
       }
+      if (req.url === '/hub/activity' && req.method === 'PUT') return send(200, { seq: body.seq })
       if (/^\/api\/v10\/channels\/\d+\/messages$/.test(req.url) && req.method === 'POST') {
         const key = body.enforce_nonce === true && body.nonce ? String(body.nonce) : null
         if (key && messages.has(key)) return send(200, { id: messages.get(key), duplicate: true })
@@ -237,4 +238,67 @@ test('a person message in a read-only channel is settled as undelivered', async 
   assert.equal(acks.length, 1)
   assert.equal(acks[0].body.outcome, 'undelivered')
   assert.match(acks[0].body.reason, /read-only/)
+})
+
+test('activity is a complete set from the real turn state: running, waiting and workers', () => {
+  const bridge = makeBridge()
+  bridge.homes.set('busy', {
+    home: { name: 'busy' },
+    turn: { channelId: '333', startedAt: 1764500000000 },
+    currentChannelId: '333',
+    awaiting: null,
+    waiting: null,
+    firstmatePane: { agent_status: 'working' },
+    workers: new Map(),
+    lastConversationByChannel: new Map(),
+  })
+  bridge.homes.set('blocked', {
+    home: { name: 'blocked' },
+    turn: null,
+    currentChannelId: null,
+    awaiting: null,
+    waiting: { channelId: '444' },
+    firstmatePane: { agent_status: 'blocked' },
+    workers: new Map(),
+    lastConversationByChannel: new Map(),
+  })
+  bridge.homes.set('workers', {
+    home: { name: 'workers' },
+    turn: null,
+    currentChannelId: null,
+    awaiting: null,
+    waiting: null,
+    firstmatePane: { agent_status: 'idle' },
+    workers: new Map([['w1', { channelId: '555' }]]),
+    lastConversationByChannel: new Map([['555', '666']]),
+  })
+  const threads = bridge.activityThreads()
+  assert.deepEqual(threads, [
+    { id: '333', running: true, workers: false, waiting: false, startedAt: 1764500000000 },
+    { id: '444', running: false, workers: false, waiting: true },
+    { id: '666', running: false, workers: true, waiting: false },
+  ])
+})
+
+test('activity reports carry the hello epoch and a rising seq, and stop without one', async () => {
+  const bridge = makeBridge()
+  const reports = []
+  bridge.hub = {
+    reportActivity: async (body) => {
+      reports.push(body)
+      return { seq: body.seq }
+    },
+  }
+  bridge.hubCaps = { features: new Set(['activity-v1']), activityEpoch: 'epoch-1' }
+  await bridge.reportActivity()
+  await bridge.reportActivity()
+  assert.equal(reports.length, 2)
+  assert.equal(reports[0].epoch, 'epoch-1')
+  assert.deepEqual([reports[0].seq, reports[1].seq], [1, 2])
+  assert.deepEqual(reports[0].threads, [])
+
+  // An older hub: no activity feature, or no epoch, means no report at all.
+  bridge.hubCaps = { features: new Set(), activityEpoch: null }
+  await bridge.reportActivity()
+  assert.equal(reports.length, 2)
 })

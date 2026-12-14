@@ -47,7 +47,7 @@ const HERDR_RETRY_MS = 5_000
 // What the bridge implements of the hub's bot protocol. Only what is here is
 // announced; the hub answers with the ones it knows, so an older hub simply
 // answers fewer (or has no /hub/hello at all) and the bridge keeps working.
-const HELLO_FEATURES = ['send-once', 'delivery-v1']
+const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -66,6 +66,10 @@ const PROMPT_SEEN_MS = 30_000
 const DELIVERY_RECEIPTS_MAX = 500
 const ACK_RETRY_MS = 10_000
 const ACK_ATTEMPTS_MAX = 20
+// The activity lease is 35 s on the hub: a complete set every 10 s, and a
+// fresh hello when the hub says the epoch is gone.
+const ACTIVITY_REPORT_MS = 10_000
+const ACTIVITY_RENEW_MS = 5_000
 
 // Anything a hub's markdown could mistake for structure is removed from a
 // thread name before it goes into a prompt, so a thread cannot inject a second
@@ -144,6 +148,10 @@ export class Bridge {
     this.outbox = []
     this.deliveryReceipts = new Map()
     this.lastAckFlush = 0
+    this.activityTimer = null
+    this.activitySeq = 0
+    this.activityRenewing = false
+    this.activityChain = Promise.resolve()
     this.dirty = false
     this.saveTimer = null
     this.commandsRegistered = false
@@ -258,6 +266,7 @@ export class Bridge {
     this.hub.on('interactionCreate', (i) => this.onInteraction(i).catch((e) => this.log(`interaction error: ${e.message}`)))
     this.hub.on('close', (code, reason) => {
       this.log(`gateway closed ${code} ${reason}`)
+      this.stopActivity()
       this.scheduleReconnect()
     })
     this.hub.on('error', (e) => this.log(`gateway error: ${e.message}`))
@@ -281,6 +290,7 @@ export class Bridge {
   // mapped. The answer is the contract: only features it names are used.
   async sayHello() {
     this.hubCaps = { features: new Set(), activityEpoch: null }
+    this.stopActivity()
     let answer
     try {
       answer = await this.hub.hello(HELLO_FEATURES)
@@ -297,6 +307,97 @@ export class Bridge {
     this.log(`hub hello: ${known.join(', ') || 'none of the bridge features'}`)
     // A message re-given at the hello may carry an answer that was never sent.
     this.flushDeliveryAcks().catch(() => {})
+    if (this.hubCaps.features.has('activity-v1') && this.hubCaps.activityEpoch) this.startActivity()
+  }
+
+  // ---- activity -----------------------------------------------------------
+  //
+  // A complete set for the machine every 10 s: what is running, what has
+  // running workers and what waits for an answer. The hub keeps a 35 s lease,
+  // so an omitted thread is idle and a stopped bridge fades out by itself.
+
+  startActivity() {
+    this.stopActivity()
+    this.activitySeq = 0
+    this.reportActivity().catch(() => {})
+    this.activityTimer = setInterval(() => {
+      this.reportActivity().catch(() => {})
+    }, ACTIVITY_REPORT_MS)
+    this.activityTimer.unref?.()
+  }
+
+  stopActivity() {
+    if (this.activityTimer) clearInterval(this.activityTimer)
+    this.activityTimer = null
+  }
+
+  // The threads this machine is executing for, from the bridge's real turn
+  // state: the open turn, a question it waits on, and running workers.
+  activityThreads() {
+    const entries = new Map()
+    const put = (id, patch) => {
+      if (!id) return
+      const cur = entries.get(id) ?? { running: false, workers: false, waiting: false }
+      entries.set(id, { ...cur, ...patch })
+    }
+    for (const st of this.homes.values()) {
+      const waiting = this.isWaiting(st)
+      const activeId = st.turn?.channelId ?? st.currentChannelId ?? st.awaiting?.channelId ?? null
+      if (activeId) {
+        const startedAt = Math.round(Number(st.turn?.startedAt))
+        put(activeId, {
+          running: true,
+          waiting,
+          ...(Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
+        })
+      } else if (waiting && st.waiting?.channelId) {
+        put(st.waiting.channelId, { waiting: true })
+      }
+      for (const w of st.workers.values()) {
+        put(st.lastConversationByChannel.get(w.channelId) ?? w.channelId, { workers: true })
+      }
+    }
+    return [...entries].map(([id, state]) => ({ id, ...state }))
+  }
+
+  async reportActivity() {
+    const epoch = this.hubCaps.activityEpoch
+    if (!this.hub || !epoch || !this.hubCaps.features.has('activity-v1')) return
+    // seq is taken now, the sends go one at a time: an older set can never
+    // arrive after a newer one.
+    const body = { epoch, seq: ++this.activitySeq, threads: this.activityThreads() }
+    this.activityChain = this.activityChain
+      .catch(() => {})
+      .then(() => this.hub.reportActivity(body))
+      .catch((e) => this.activityFailed(e, body.epoch))
+    return this.activityChain
+  }
+
+  // A change worth telling now: the 10 s renewal would leave the app stale.
+  activityChanged() {
+    if (!this.activityTimer) return
+    this.reportActivity().catch(() => {})
+  }
+
+  activityFailed(e, epoch) {
+    // A report queued under an epoch that is already gone says nothing.
+    if (epoch !== this.hubCaps.activityEpoch) return
+    // 409: the epoch was retired (a lease ran out, or the hub restarted):
+    // a fresh hello is the only way back, and it brings a new epoch.
+    if (e.status === 409) {
+      this.stopActivity()
+      this.logOnce('activity-rehello', `activity report refused (${e.message}); announcing again`)
+      if (!this.activityRenewing) {
+        this.activityRenewing = true
+        const timer = setTimeout(() => {
+          this.activityRenewing = false
+          this.sayHello().catch(() => {})
+        }, ACTIVITY_RENEW_MS)
+        timer.unref?.()
+      }
+      return
+    }
+    this.logOnce('activity-error', `activity report failed (${e.message}); will retry`)
   }
 
   // Guild-scoped commands, registered once per connection. A failure is not
@@ -332,6 +433,7 @@ export class Bridge {
   async stop() {
     this.stopping = true
     this.stopFlag.stop()
+    this.stopActivity()
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
     if (this.saveTimer) clearTimeout(this.saveTimer)
@@ -685,6 +787,7 @@ export class Bridge {
       if (st.waiting) {
         st.waiting = null
         this.markDirty()
+        this.activityChanged()
       }
       return
     }
@@ -701,6 +804,7 @@ export class Bridge {
     const text = `-# **Question:** ${reason}${who}`
     const sent = await this.post(st, channelId, text, { notify: true })
     st.waiting = { key, channelId }
+    this.activityChanged()
     st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }
     this.markDirty()
   }
@@ -852,6 +956,7 @@ export class Bridge {
     st.turn = null
     st.pendingTools.clear()
     this.markDirty()
+    this.activityChanged()
     if (!target) return
     const stop = e.stopReason
     if (stop === 'aborted') {
@@ -1339,6 +1444,7 @@ export class Bridge {
     if (parent && parent !== conversationId) st.lastConversationByChannel.set(parent, conversationId)
     st.lastChannelId = conversationId
     await this.pulseTyping(st, conversationId, true)
+    this.activityChanged()
     return { ok: true }
   }
 

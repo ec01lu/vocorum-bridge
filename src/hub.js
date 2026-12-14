@@ -91,6 +91,12 @@ export class VocorumHub extends EventEmitter {
     return this.restHub('POST', `/hub/delivery/${encodeURIComponent(id)}/ack`, body)
   }
 
+  // A complete activity set for this machine (activity-v1), under the epoch a
+  // hello gave.
+  async reportActivity(body) {
+    return this.restHub('PUT', '/hub/activity', body)
+  }
+
   connect() {
     return new Promise((resolve, reject) => {
       this.closed = false
