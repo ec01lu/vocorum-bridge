@@ -280,3 +280,62 @@ test('a stop request for a run that is not registered here is refused, never gue
   assert.equal(puts[0].body.state, 'running')
   assert.match(puts[0].body.cancel_error, /not active/)
 })
+
+test('a transient error on the cancel report is retried with the cancel answer, and the run is not stopped twice', async () => {
+  const puts = []
+  let fail = true
+  const run = { outcome: null }
+  const hub = {
+    putJob: async (thread, id, body) => {
+      puts.push({ thread, id, body })
+      if (fail && body.cancel_result === 'cancelled') {
+        fail = false
+        throw new Error('fetch failed')
+      }
+    },
+    jobCancellations: async () => ({ jobs: [{ id: 'turn', thread_id: '9', run_id: 'run-1', state: 'running', label: 'Firstmate is working', cancel: { id: 'c-1', state: 'requested' } }] }),
+  }
+  let now = 1_000_000
+  const jobs = new JobReporter(hub, { log: () => {}, now: () => now })
+  jobs.enable({ jobs: true, cancel: true })
+  await jobs.sync([{ key: 'k', thread: '9', id: 'turn', label: 'Firstmate is working', state: 'running', runId: 'run-1', run, cancellable: true }])
+  let stops = 0
+  const stop = async () => {
+    stops += 1
+    return { ok: true }
+  }
+  await jobs.readCancellations(stop)
+  assert.equal(stops, 1)
+  const first = puts.at(-1).body
+  assert.equal(first.cancel_result, 'cancelled')
+  // The hub wakes the bot again for the same request: the run is not stopped twice, the answer is sent again.
+  await jobs.readCancellations(stop)
+  assert.equal(stops, 1, 'stopped once')
+  const retried = puts.at(-1).body
+  assert.equal(retried.cancel_id, 'c-1')
+  assert.equal(retried.cancel_result, 'cancelled')
+  assert.equal(retried.state, 'failed')
+  assert.equal(jobs.records.size, 0)
+
+  // The same through the poll's own retry of a card that did not close.
+  const again = []
+  let failAgain = true
+  const hub2 = {
+    putJob: async (thread, id, body) => {
+      again.push(body)
+      if (failAgain && body.cancel_result === 'cancelled') {
+        failAgain = false
+        throw new Error('fetch failed')
+      }
+    },
+    jobCancellations: hub.jobCancellations,
+  }
+  const jobs2 = new JobReporter(hub2, { log: () => {}, now: () => now })
+  jobs2.enable({ jobs: true, cancel: true })
+  await jobs2.sync([{ key: 'k', thread: '9', id: 'turn', label: 'Firstmate is working', state: 'running', runId: 'run-1', run: { outcome: null }, cancellable: true }])
+  await jobs2.readCancellations(stop)
+  now += 11_000
+  await jobs2.sync([])
+  assert.equal(again.at(-1).cancel_result, 'cancelled', 'the poll retry carries the cancel answer too')
+  assert.equal(again.at(-1).cancel_id, 'c-1')
+})
