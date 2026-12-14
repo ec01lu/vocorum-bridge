@@ -565,23 +565,84 @@ test('aborting a held prompt answers its obligation undelivered', async () => {
   assert.match(acks[0].body.reason, /aborted/)
 })
 
-test('a newer revision also withdraws the queued copy of the same message', async () => {
+test('a newer revision leaves the queued copy of the same message where it is, and is answered with the saved outcome', async () => {
   const bridge = makeBridge()
   const edits = []
+  const acks = []
   bridge.ownerId = '999'
   bridge.herdr = herdrStub()
   bridge.hub = {
     typing: async () => {},
     editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
-    ackDelivery: async (key) => ({ id: key }),
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
   }
   const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
   st.queues.set('222', [{ id: 'q1', text: 'first', messageId: '111', files: [], ackId: 'ack-1' }])
   bridge.homes.set('h', st)
-  bridge.deliveryReceipts.set('ob-1', { messageId: '111', threadId: '222', revision: 1, outcome: 'accepted', acked: true })
+  bridge.deliveryReceipts.set('ob-1', { messageId: '111', threadId: '222', sessionId: 'sess-1', revision: 1, outcome: 'accepted', acked: true })
   await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'second', obligation: { id: 'ob-1', revision: 2 } })
-  assert.equal(st.queues.get('222').length, 0)
-  assert.deepEqual(edits.map((e) => e.id), ['ack-1'])
+  assert.deepEqual(st.queues.get('222').map((i) => i.id), ['q1'])
+  assert.deepEqual(edits, [])
+  assert.equal(bridge.herdr.prompts.length, 0)
+  assert.deepEqual(acks.map((a) => [a.body.revision, a.body.outcome]), [[2, 'accepted']])
+})
+
+test('an obligation copy of a message already queued keeps the queue order and its ack, and is answered accepted', async () => {
+  const bridge = makeBridge()
+  const edits = []
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
+  st.queues.set('222', [
+    { id: 'qa', text: 'a', messageId: '110', files: [], ackId: 'ack-a' },
+    { id: 'qm', text: 'm', messageId: '111', files: [], ackId: 'ack-m' },
+    { id: 'qb', text: 'b', messageId: '112', files: [], ackId: 'ack-b' },
+  ])
+  bridge.homes.set('h', st)
+  // The plain gateway take of the message queued it and was answered accepted.
+  bridge.markSeen('111')
+  bridge.plainTakes.set('111', Promise.resolve({ outcome: 'accepted', sessionId: 'sess-1' }))
+  await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'm', obligation: { id: 'ob-1', revision: 0 } })
+  assert.deepEqual(st.queues.get('222').map((i) => i.id), ['qa', 'qm', 'qb'])
+  assert.deepEqual(edits, [])
+  assert.deepEqual(acks.map((a) => [a.body.messageId, a.body.revision, a.body.outcome]), [['111', 0, 'accepted']])
+})
+
+test('an obligation copy that arrives while the first plain take ends in a retry is not answered', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  let release
+  const gate = new Promise((r) => {
+    release = r
+  })
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    getChannel: async () => {
+      await gate
+      throw new Error('temporary failure')
+    },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  bridge.homes.set('h', homeState({ channels: new Map() }))
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello' }
+  const first = bridge.onMessage(m)
+  await new Promise((r) => setImmediate(r))
+  const second = bridge.onMessage({ ...m, obligation: { id: 'ob-1', revision: 1 } })
+  await new Promise((r) => setImmediate(r))
+  release()
+  await Promise.all([first, second])
+  assert.equal(acks.length, 0, 'a retry is no answer: the hub gives the message again')
+  assert.equal(bridge.deliveryReceipts.size, 0)
+  assert.equal(bridge.herdr.prompts.length, 0)
+  assert.equal(bridge.seen.has('111'), false)
 })
 
 test('a second copy of a message answers nothing while the first take runs', async () => {
