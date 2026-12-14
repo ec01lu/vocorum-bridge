@@ -1158,6 +1158,25 @@ export class Bridge {
     return null
   }
 
+  // A newer revision replaces every waiting copy of the same message, so the
+  // prompt runs once and no stale revision is typed first. A queued copy was
+  // already answered accepted when it was queued; its ack line is withdrawn.
+  async dropWaitingCopies(messageId) {
+    if (!messageId) return
+    for (const st of this.homes.values()) {
+      st.pending = st.pending.filter((item) => item.messageId !== messageId)
+      for (const [channelId, q] of st.queues) {
+        const removed = q.filter((item) => item.messageId === messageId)
+        if (!removed.length) continue
+        st.queues.set(channelId, q.filter((item) => item.messageId !== messageId))
+        for (const item of removed) {
+          if (item.ackId) await this.editPost(st, channelId, item.ackId, REMOVED_FROM_QUEUE)
+        }
+      }
+    }
+    this.markDirty()
+  }
+
   async onMessage(m) {
     const obligation = this.obligationOf(m)
     if (obligation) {
@@ -1173,8 +1192,11 @@ export class Bridge {
       const held = this.heldObligation(key)
       if (held && Number(held.revision) >= revision) return
       // A newer revision is a fenced replacement: the message may be taken
-      // again even though an older copy was already seen.
-      if (prev || held) this.seen.delete(m.id)
+      // again, and every older waiting copy of it goes first.
+      if (prev || held) {
+        await this.dropWaitingCopies(m.id)
+        this.seen.delete(m.id)
+      }
     }
     const result = await this.takeMessage(m)
     if (obligation) await this.settleObligation(m, obligation, result)
@@ -1549,7 +1571,16 @@ export class Bridge {
     const next = st.pending.shift()
     this.markDirty()
     const info = await this.resolveChannel(st, next.channelId)
-    if (!info) return
+    if (!info) {
+      if (next.obligation) {
+        await this.settleObligation(
+          { id: next.messageId, channel_id: next.channelId },
+          next.obligation,
+          { outcome: 'undelivered', reason: 'the thread for this prompt is no longer available', sessionId: st.sessionId ?? null },
+        )
+      }
+      return
+    }
     const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null)
     // Held again by a turn that started meanwhile: it is back in pending.
     if (d.held || !next.obligation) return
@@ -1642,6 +1673,14 @@ export class Bridge {
     }
     const held = st.pending.filter((p) => p.channelId === channelId)
     st.pending = st.pending.filter((p) => p.channelId !== channelId)
+    for (const item of held) {
+      if (!item.obligation) continue
+      await this.settleObligation(
+        { id: item.messageId, channel_id: item.channelId },
+        item.obligation,
+        { outcome: 'undelivered', reason: 'the prompt was aborted before it ran', sessionId: st.sessionId ?? null },
+      )
+    }
     const cleared = await this.clearQueue(st, channelId)
     return { cleared: [...held.map((p) => p.text), ...cleared.cleared] }
   }

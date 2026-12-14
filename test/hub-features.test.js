@@ -122,11 +122,6 @@ test('the bridge keeps only the features the hub names, and none when the route 
   }
   await assert.doesNotReject(() => bridge.sayHello())
   assert.equal(bridge.hubCaps.features.size, 0)
-  assert.equal(bridge.hub.sendOnce, false)
-
-  bridge.hub = { hello: async () => ({ features: ['send-once'] }) }
-  await bridge.sayHello()
-  assert.equal(bridge.hub.sendOnce, true)
 })
 
 test('every send carries a nonce with enforce_nonce, and the same nonce posts once', async () => {
@@ -153,6 +148,24 @@ test('an older hub gets a plain body, with no nonce and no enforce_nonce', async
   assert.equal(requests[0].body.content, 'hello')
   assert.equal(requests[0].body.nonce, undefined)
   assert.equal(requests[0].body.enforce_nonce, undefined)
+})
+
+test('the bridge sends a nonce only after the hub names send-once', async () => {
+  requests.length = 0
+  const bridge = makeBridge()
+  bridge.hub = new VocorumHub({ token: '1:secret', baseUrl })
+  bridge.broker = async () => '123'
+  bridge.hub.hello = async () => ({ features: [] })
+  await bridge.sayHello()
+  await bridge.post({}, '123', 'before hello')
+  assert.equal(requests.at(-1).body.nonce, undefined)
+  assert.equal(requests.at(-1).body.enforce_nonce, undefined)
+
+  bridge.hub.hello = async () => ({ features: ['send-once'] })
+  await bridge.sayHello()
+  await bridge.post({}, '123', 'after hello')
+  assert.match(requests.at(-1).body.nonce, /^[A-Za-z0-9_-]{1,25}$/)
+  assert.equal(requests.at(-1).body.enforce_nonce, true)
 })
 
 test('a post held in the outbox retries with its first nonce', async () => {
@@ -440,4 +453,84 @@ test('a held prompt is not acknowledged until it is typed', async () => {
   assert.equal(acks.length, 1)
   assert.equal(acks[0].body.outcome, 'accepted')
   assert.equal(acks[0].body.revision, 1)
+})
+
+test('a newer revision replaces the waiting copy of the same message', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    editMessage: async () => {},
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ turn: { channelId: '333', startedAt: 1 }, currentChannelId: '333' })
+  bridge.homes.set('h', st)
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0 }
+  await bridge.onMessage({ ...m, content: 'first', obligation: { id: 'ob-1', revision: 1 } })
+  assert.equal(st.pending.length, 1)
+  await bridge.onMessage({ ...m, content: 'second', obligation: { id: 'ob-1', revision: 2 } })
+  assert.equal(st.pending.length, 1, 'only the newer revision waits')
+  assert.equal(st.pending[0].obligation.revision, 2)
+  assert.equal(st.pending[0].text, 'second')
+
+  st.turn = null
+  st.currentChannelId = null
+  await bridge.pumpPending(st)
+  assert.equal(bridge.herdr.prompts.length, 1)
+  assert.match(bridge.herdr.prompts[0].text, /second$/)
+})
+
+test('a pending prompt whose thread is gone answers undelivered instead of vanishing', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    getChannel: async () => { throw new Error('Unknown Channel') },
+    ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } },
+  }
+  const st = homeState({ channels: new Map() })
+  st.pending.push({ channelId: '999', text: 'hello', files: [], messageId: '111', obligation: { id: 'ob-2', revision: 1 } })
+  bridge.homes.set('h', st)
+  await bridge.pumpPending(st)
+  assert.equal(st.pending.length, 0)
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'undelivered')
+  assert.match(acks[0].body.reason, /no longer available/)
+})
+
+test('aborting a held prompt answers its obligation undelivered', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.hub = { ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  const st = homeState()
+  st.pending.push({ channelId: '222', text: 'hello', files: [], messageId: '111', obligation: { id: 'ob-3', revision: 1 } })
+  bridge.homes.set('h', st)
+  const out = await bridge.abortConversation(st, '222')
+  assert.deepEqual(out.cleared, ['hello'])
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'undelivered')
+  assert.match(acks[0].body.reason, /aborted/)
+})
+
+test('a newer revision also withdraws the queued copy of the same message', async () => {
+  const bridge = makeBridge()
+  const edits = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = {
+    typing: async () => {},
+    editMessage: async (channelId, id, content) => { edits.push({ channelId, id, content }) },
+    ackDelivery: async (key) => ({ id: key }),
+  }
+  const st = homeState({ turn: { channelId: '333' }, currentChannelId: '333' })
+  st.queues.set('222', [{ id: 'q1', text: 'first', messageId: '111', files: [], ackId: 'ack-1' }])
+  bridge.homes.set('h', st)
+  bridge.deliveryReceipts.set('ob-1', { messageId: '111', threadId: '222', revision: 1, outcome: 'accepted', acked: true })
+  await bridge.onMessage({ id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'second', obligation: { id: 'ob-1', revision: 2 } })
+  assert.equal(st.queues.get('222').length, 0)
+  assert.deepEqual(edits.map((e) => e.id), ['ack-1'])
 })
