@@ -85,6 +85,12 @@ export class VocorumHub extends EventEmitter {
     return this.restHub('POST', '/hub/hello', { features })
   }
 
+  // Answer for one person message the hub is holding for this machine
+  // (delivery-v1). The same answer again is accepted, a different one is not.
+  async ackDelivery(id, body) {
+    return this.restHub('POST', `/hub/delivery/${encodeURIComponent(id)}/ack`, body)
+  }
+
   connect() {
     return new Promise((resolve, reject) => {
       this.closed = false

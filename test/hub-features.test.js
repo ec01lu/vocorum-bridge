@@ -10,6 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Bridge } from '../src/bridge.js'
 import { VocorumHub } from '../src/hub.js'
+import { loadConfig } from '../src/config.js'
 
 const requests = []
 const messages = new Map()
@@ -122,4 +123,118 @@ test('a post held in the outbox retries with its first nonce', async () => {
   await bridge.flushOutbox()
   assert.equal(bridge.outbox.length, 0)
   assert.deepEqual(nonces, [nonces[0], nonces[0]])
+})
+
+test('homes[].machine maps a home to the hub machine, defaulting to the category name', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-machine-'))
+  const home = path.join(root, 'home')
+  fs.mkdirSync(home)
+  const file = path.join(root, 'config.json')
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      homes: [
+        { name: 'firstmate', path: home },
+        { name: 'devmate-test', path: home, machine: 'vocorum-bridge' },
+      ],
+    }),
+  )
+  const cfg = loadConfig(file)
+  assert.equal(cfg.homes[0].name, 'firstmate')
+  assert.equal(cfg.homes[0].machine, 'firstmate')
+  assert.equal(cfg.homes[1].name, 'devmate-test')
+  assert.equal(cfg.homes[1].machine, 'vocorum-bridge')
+})
+
+test('an obligation is answered once, with the outcome the bridge took', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.hub = {
+    ackDelivery: async (key, body) => {
+      acks.push({ key, body })
+      return { id: key, revision: body.revision, state: body.outcome }
+    },
+  }
+  const m = { id: '111', channel_id: '222' }
+  await bridge.settleObligation(m, { id: 'ob-1', revision: 2 }, { outcome: 'accepted', sessionId: 'sess-1' })
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].key, 'ob-1')
+  assert.deepEqual(acks[0].body, {
+    messageId: '111',
+    threadId: '222',
+    sessionId: 'sess-1',
+    revision: 2,
+    outcome: 'accepted',
+  })
+  // The hub gives the same revision again: the saved answer is enough.
+  await bridge.settleObligation(m, { id: 'ob-1', revision: 2 }, { outcome: 'accepted' })
+  assert.equal(acks.length, 1)
+})
+
+test('a refused message is answered undelivered, in one line, and a lost answer is retried', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  let fail = true
+  bridge.hub = {
+    ackDelivery: async (key, body) => {
+      if (fail) {
+        fail = false
+        throw new Error('hub unreachable')
+      }
+      acks.push({ key, body })
+      return { id: key, revision: body.revision, state: 'failed' }
+    },
+  }
+  const m = { id: '111', channel_id: '222' }
+  await bridge.settleObligation(m, { id: 'ob-2', revision: 1 }, { outcome: 'undelivered', reason: 'firstmate\nis   blocked' })
+  const receipt = bridge.deliveryReceipts.get('ob-2')
+  assert.equal(receipt.acked, false)
+  assert.equal(receipt.reason, 'firstmate is blocked')
+  assert.equal(acks.length, 0)
+  bridge.lastAckFlush = 0
+  await bridge.flushDeliveryAcks()
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'undelivered')
+  assert.equal(acks[0].body.reason, 'firstmate is blocked')
+})
+
+test('a receipt survives a restart, so a re-given message is not delivered twice', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-receipts-'))
+  const cfg = { hub: { stateDir: root }, herdr: {}, homes: [] }
+  const first = new Bridge(cfg, { log: () => {} })
+  first.hub = { ackDelivery: async (key, body) => ({ id: key, revision: body.revision, state: 'accepted' }) }
+  await first.settleObligation({ id: '111', channel_id: '222' }, { id: 'ob-3', revision: 1 }, { outcome: 'accepted' })
+  first.saveState()
+
+  const second = new Bridge(cfg, { log: () => {} })
+  assert.equal(second.loadState(), false) // no homes saved, but receipts are
+  assert.equal(second.deliveryReceipts.get('ob-3')?.acked, true)
+})
+
+test('a person message in a read-only channel is settled as undelivered', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.hub = {
+    ackDelivery: async (key, body) => {
+      acks.push({ key, body })
+      return { id: key, revision: body.revision, state: 'failed' }
+    },
+  }
+  bridge.homes.set('h', {
+    home: { name: 'h' },
+    channels: new Map([['222', { name: 'knowledge', kind: 'knowledge' }]]),
+    cursors: new Map(),
+  })
+  await bridge.onMessage({
+    id: '111',
+    channel_id: '222',
+    author: { id: '999', bot: false },
+    type: 0,
+    content: 'hello',
+    obligation: { id: 'ob-4', revision: 1 },
+  })
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'undelivered')
+  assert.match(acks[0].body.reason, /read-only/)
 })
