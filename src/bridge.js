@@ -186,6 +186,8 @@ export class Bridge {
     // null: not known yet, 'yes' or 'no' as this connection's hub showed. A Briefing answer taken, by page version and text, so a Send the hub re-gives is not typed twice.
     this.briefingState = null
     this.briefingTaken = new Map()
+    this.stopReadsReady = false
+    this.stopReadPending = false
     // Thread metadata: the same probe (null, 'yes', 'no'), and what was set per thread.
     this.metaState = null
     this.metaSet = new Map()
@@ -369,6 +371,9 @@ export class Bridge {
     // Live jobs: the run and the workers as cards; with both stop features the
     // owner's stop on a run is read here and mapped to /abort.
     this.jobs.enable({ jobs: this.hubCaps.features.has('jobs'), cancel: this.hubCaps.features.has('job-cancel') && this.hubCaps.features.has('job-cancel-hook') })
+    // A stop asked for while the bridge was down is read once the run's card is
+    // registered (the next syncJobs): read now, it would find no run to stop.
+    this.stopReadsReady = false
     this.readStopRequests()
     if (this.hubCaps.features.has('delivery')) await this.sweepQueues().catch((e) => this.logOnce('queue-sweep', `could not report the queue at connect (${e.message}); will report as it changes`))
   }
@@ -2103,9 +2108,21 @@ export class Bridge {
     }
     await this.jobs.sync(this.desiredJobs())
     await this.jobs.reconcile()
+    // The run is registered now: stop requests that came in before (at the
+    // hello, or while the bridge was down) can be matched to it.
+    // Not awaited: a stop waits for the pane, and the poll must go on meanwhile.
+    if (!this.stopReadsReady || this.stopReadPending) {
+      this.stopReadsReady = true
+      this.stopReadPending = false
+      this.readStopRequests()
+    }
   }
 
   readStopRequests() {
+    if (!this.stopReadsReady) {
+      this.stopReadPending = true
+      return Promise.resolve()
+    }
     return this.jobs.readCancellations((rec) => this.stopJobRun(rec), (rec) => { if (rec.ctx) rec.ctx.jobHold = false }).catch((e) => this.log(`stop request error: ${e.message}`))
   }
 
