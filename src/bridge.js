@@ -19,7 +19,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
-import { VocorumHub, ChannelType, StopFlag } from './hub.js'
+import { VocorumHub, ChannelType, StopFlag, newNonce } from './hub.js'
 import { HerdrClient, discoverSocket, findFirstmatePane, sessionPathOf, sameDir } from './herdr.js'
 import { SessionReader, lastTurnInfo, sessionIdOf } from './session.js'
 import { inputBox } from './draft.js'
@@ -917,11 +917,15 @@ export class Bridge {
 
   async post(st, channelId, content, { replyTo = null, notify = false } = {}) {
     const target = await this.broker(st, channelId)
+    const flags = notify ? NOTIFY_FLAGS : SILENT_FLAGS
+    // One nonce per logical post: the outbox keeps it, so a retry after a lost
+    // answer is the same send and the hub writes it once.
+    const nonce = newNonce()
     try {
-      const sent = await this.hub.sendMessage(target, content, { replyTo, flags: notify ? NOTIFY_FLAGS : SILENT_FLAGS })
+      const sent = await this.hub.sendMessage(target, content, { replyTo, flags, nonce })
       return sent?.id ?? true
     } catch (e) {
-      this.queueOutbox(target, content, e)
+      this.queueOutbox(target, content, e, { nonce, flags })
       return false
     }
   }
@@ -937,10 +941,10 @@ export class Bridge {
     }
   }
 
-  queueOutbox(channelId, content, error) {
+  queueOutbox(channelId, content, error, { nonce = newNonce(), flags = SILENT_FLAGS } = {}) {
     if (this.outbox.length >= OUTBOX_MAX) this.outbox.shift()
     if (this.outbox.length === 0) this.log(`hub did not take a post (${error?.message ?? error}); holding it to retry`)
-    this.outbox.push({ channelId, content, attempts: 0, at: Date.now() })
+    this.outbox.push({ channelId, content, nonce, flags, attempts: 0, at: Date.now() })
     this.markDirty()
   }
 
@@ -949,7 +953,7 @@ export class Bridge {
     const pending = this.outbox.slice(0, 20)
     for (const item of pending) {
       try {
-        await this.hub.sendMessage(item.channelId, item.content)
+        await this.hub.sendMessage(item.channelId, item.content, { nonce: item.nonce ?? newNonce(), flags: item.flags ?? SILENT_FLAGS })
         const i = this.outbox.indexOf(item)
         if (i >= 0) this.outbox.splice(i, 1)
         this.log(`posted a held message to ${item.channelId}`)

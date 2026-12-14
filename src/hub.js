@@ -3,6 +3,7 @@
 // (option C), which the report proved against a throwaway hub.
 import WebSocket from 'ws'
 import { EventEmitter } from 'node:events'
+import { randomBytes } from 'node:crypto'
 
 export const INTENTS = 1 | 512 | 32768 // Guilds, GuildMessages, MessageContent
 
@@ -14,6 +15,14 @@ export const ChannelType = {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// Discord's nonce: the sender's own id for a message, at most 25 characters.
+// With enforce_nonce the hub writes it once: a retry after a lost answer finds
+// the receipt instead of posting a second copy. Random, so it also survives a
+// bridge restart.
+export function newNonce() {
+  return randomBytes(12).toString('base64url')
+}
 
 // How long a heartbeat may go unanswered before the socket is treated as dead.
 const ACK_DEADLINE_MS = 10_000
@@ -249,8 +258,8 @@ export class VocorumHub extends EventEmitter {
 
   // Kimaki's bot lines never parse mentions or ping; the flags carry whether
   // the line notifies (footer, error) or is silent (text, tools, banner).
-  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0 } = {}) {
-    const body = { content, allowed_mentions: { parse: [], replied_user: false } }
+  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0, nonce = null } = {}) {
+    const body = { content, nonce: nonce ?? newNonce(), enforce_nonce: true, allowed_mentions: { parse: [], replied_user: false } }
     if (replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false }
     if (components) body.components = components
     if (flags) body.flags = flags

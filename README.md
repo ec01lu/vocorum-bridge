@@ -52,6 +52,8 @@ The bot does not implement the hub's Kimaki-only extras (live reasoning, queue r
 
 After each gateway connection the bridge opts in to the hub's bot protocol with `POST /hub/hello`, naming only what it implements. The hub answers the features it knows, and the bridge uses exactly those: an older hub that knows none, or has no such route, is logged once and everything else keeps working. Nothing in the bridge requires the newer routes.
 
+Every message the bridge posts carries a `nonce` with `enforce_nonce`, so a send whose answer was lost is written once when it is retried (the outbox keeps the first nonce). An older hub ignores the flag and posts as before.
+
 ### Where it cannot match, and says so
 
 | Native Kimaki behaviour | Here |

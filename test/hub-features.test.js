@@ -12,6 +12,8 @@ import { Bridge } from '../src/bridge.js'
 import { VocorumHub } from '../src/hub.js'
 
 const requests = []
+const messages = new Map()
+let messageCount = 0
 let server
 let baseUrl
 
@@ -29,6 +31,13 @@ before(async () => {
       if (req.url === '/hub/hello' && req.method === 'POST') {
         const known = ['send-once', 'delivery-v1', 'activity-v1'].filter((f) => body.features.includes(f))
         return send(200, { features: known, limits: { message: null }, activityEpoch: known.includes('activity-v1') ? 'epoch-1' : undefined })
+      }
+      if (/^\/api\/v10\/channels\/\d+\/messages$/.test(req.url) && req.method === 'POST') {
+        const key = body.enforce_nonce === true && body.nonce ? String(body.nonce) : null
+        if (key && messages.has(key)) return send(200, { id: messages.get(key), duplicate: true })
+        const id = `message-${++messageCount}`
+        if (key) messages.set(key, id)
+        return send(200, { id, content: body.content })
       }
       return send(404, { message: 'Not found' })
     })
@@ -74,4 +83,43 @@ test('the bridge keeps only the features the hub names, and none when the route 
   }
   await assert.doesNotReject(() => bridge.sayHello())
   assert.equal(bridge.hubCaps.features.size, 0)
+})
+
+test('every send carries a nonce with enforce_nonce, and the same nonce posts once', async () => {
+  requests.length = 0
+  const hub = new VocorumHub({ token: '1:secret', baseUrl })
+  const first = await hub.sendMessage('123', 'hello')
+  const second = await hub.sendMessage('123', 'hello again')
+  assert.notEqual(first.id, second.id)
+  assert.equal(requests[0].body.enforce_nonce, true)
+  assert.match(requests[0].body.nonce, /^[A-Za-z0-9_-]{1,25}$/)
+  assert.notEqual(requests[0].body.nonce, requests[1].body.nonce)
+
+  const once = await hub.sendMessage('123', 'retry me', { nonce: 'a-fixed-nonce' })
+  const again = await hub.sendMessage('123', 'retry me', { nonce: 'a-fixed-nonce' })
+  assert.equal(once.id, again.id)
+  assert.equal(again.duplicate, true)
+})
+
+test('a post held in the outbox retries with its first nonce', async () => {
+  const bridge = makeBridge()
+  const nonces = []
+  let fail = true
+  bridge.hub = {
+    sendMessage: async (_channel, _content, { nonce }) => {
+      nonces.push(nonce)
+      if (fail) {
+        fail = false
+        throw new Error('the answer was lost')
+      }
+      return { id: 'm1' }
+    },
+  }
+  bridge.broker = async () => '123'
+  await bridge.post({}, '123', 'hello')
+  assert.equal(bridge.outbox.length, 1)
+  assert.equal(nonces.length, 1)
+  await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 0)
+  assert.deepEqual(nonces, [nonces[0], nonces[0]])
 })
