@@ -1578,7 +1578,14 @@ export class Bridge {
     // the Kimaki rule decides, a message ending in `queue` or `q`.
     const inThread = Boolean(info.thread)
     const delivery = inThread && (m.delivery === 'queue' || m.delivery === 'fork') ? m.delivery : null
-    const parsed = delivery ? { text: raw, queue: delivery === 'queue' } : inThread ? stripQueueSuffix(raw) : { text: raw, queue: false }
+    // The suffix is the person's way of asking, never part of the prompt (or the
+    // thread name): it is cut whichever way the message was queued.
+    const stripped = stripQueueSuffix(raw)
+    const parsed = delivery
+      ? { text: stripped.text || raw, queue: delivery === 'queue' }
+      : inThread
+        ? stripped
+        : { text: stripped.text || raw, queue: false }
     if (!parsed.text && files.length === 0) return { outcome: 'undelivered', reason: 'the message had no text' }
 
     // Check the pane before opening a thread: a refusal belongs under the

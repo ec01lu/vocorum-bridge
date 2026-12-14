@@ -694,3 +694,33 @@ test('a message taken with no obligation and later given with one is answered wi
   assert.equal(acks.at(-1).body.outcome, 'undelivered')
   assert.match(acks.at(-1).body.reason, /unsent text/)
 })
+
+test('the `. queue` suffix is not typed or used in a thread name, however the message was queued', async () => {
+  const bridge = makeBridge()
+  bridge.ownerId = '999'
+  bridge.metaState = 'no'
+  bridge.herdr = herdrStub()
+  const names = []
+  bridge.hub = {
+    typing: async () => {},
+    sendMessage: async () => ({ id: 'p1' }),
+    reportQueue: async () => {},
+    createThreadFromMessage: async (_channel, _id, name) => {
+      names.push(name)
+      return { id: '333', name }
+    },
+    addThreadMember: async () => {},
+  }
+  bridge.broker = async (_st, id) => id
+  const st = homeState({ channels: new Map([['222', { name: 'project', kind: 'project', thread: 'a thread', parentId: '111' }], ['111', { name: 'project', kind: 'project' }]]), turn: { channelId: '222' }, currentChannelId: '222' })
+  bridge.homes.set('h', st)
+  // The app's own Queue choice, in a thread that is running: the text is the person's, without the suffix.
+  await bridge.onMessage({ id: '10', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'do it. queue', delivery: 'queue' })
+  assert.equal(st.queues.get('222')[0].text, 'do it')
+  // A channel message that ends the same way opens a thread named, and typed, without it.
+  st.turn = null
+  st.currentChannelId = null
+  await bridge.onMessage({ id: '11', channel_id: '111', author: { id: '999', bot: false }, type: 0, content: 'channel task. queue' })
+  assert.deepEqual(names, ['channel task'])
+  assert.match(bridge.herdr.prompts.at(-1).text, /\nchannel task$/)
+})
