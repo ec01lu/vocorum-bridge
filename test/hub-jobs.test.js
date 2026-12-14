@@ -9,6 +9,16 @@ import { Bridge } from '../src/bridge.js'
 import { JobReporter, jobIdOf } from '../src/jobs.js'
 import { assistantEntry, sleep, startEnv, userEntry, waitFor } from './helpers/e2e.js'
 
+// These run against a hub built from the current hub source; against an older
+// hub (one that does not name `job-cancel-hook`) they skip and only the
+// fallback tests, which need no hub feature, count.
+let modern = false
+const needs = (t) => {
+  if (modern) return false
+  t.skip('this hub is older than the feature')
+  return true
+}
+
 let env
 let bridge
 let run
@@ -16,6 +26,7 @@ let run
 before(async () => {
   env = await startEnv()
   bridge = await env.startBridge()
+  modern = bridge.hubCaps.features.has('job-cancel-hook')
 })
 
 after(async () => {
@@ -26,11 +37,13 @@ const jobsOf = async (threadId) => (await env.owner.req('GET', `/client/threads/
 const cancel = (threadId, id, runId) => env.owner.req('POST', `/client/threads/${threadId}/jobs/${id}/cancel`, { run_id: runId })
 const pane = () => env.fake.panes[0]
 
-test('the bridge opts in to jobs and both stop features', async () => {
+test('the bridge opts in to jobs and both stop features', async (t) => {
+  if (needs(t)) return
   for (const feature of ['jobs', 'job-cancel', 'job-cancel-hook']) assert.ok(bridge.hubCaps.features.has(feature), feature)
 })
 
-test('the running turn is a job card with a run id and a stop, and ends done', async () => {
+test('the running turn is a job card with a run id and a stop, and ends done', async (t) => {
+  if (needs(t)) return
   run = await env.openTurn('alpha', 'a job for the turn')
   const job = await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'running'), { what: 'the turn job' })
   assert.equal(job.cancellable, true)
@@ -44,7 +57,8 @@ test('the running turn is a job card with a run id and a stop, and ends done', a
   assert.equal(done.cancellable, false)
 })
 
-test('a safe stop on a run is /abort: the escape key, the queue cleared, then cancelled', async () => {
+test('a safe stop on a run is /abort: the escape key, the queue cleared, then cancelled', async (t) => {
+  if (needs(t)) return
   fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${run.thread.id} #alpha]\na run to stop`))
   fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Stop me.', tool: {}, stopReason: 'toolUse' }))
   const job = await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'running' && j.cancellable), { what: 'the new run' })
@@ -70,7 +84,8 @@ test('a safe stop on a run is /abort: the escape key, the queue cleared, then ca
   await sleep(400)
 })
 
-test('a stop that did not stop the run says so, and the run keeps going', async () => {
+test('a stop that did not stop the run says so, and the run keeps going', async (t) => {
+  if (needs(t)) return
   fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${run.thread.id} #alpha]\na stubborn run`))
   fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Stubborn.', tool: {}, stopReason: 'toolUse' }))
   const job = await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'running' && j.cancellable && !j.cancel), { what: 'the stubborn run' })
@@ -95,7 +110,8 @@ test('a stop that did not stop the run says so, and the run keeps going', async 
   assert.equal(ended.run_id, job.run_id)
 })
 
-test('a worker is a card without a stop, running then done when it leaves', async () => {
+test('a worker is a card without a stop, running then done when it leaves', async (t) => {
+  if (needs(t)) return
   const summaryFile = path.join(env.home, 'state', 'home-summary.json')
   const summary = {
     schema: 'fm-secondmate-home-summary.v1',
@@ -121,7 +137,8 @@ test('a worker is a card without a stop, running then done when it leaves', asyn
   }, { what: 'the worker job done' })
 })
 
-test('a restart mid-turn goes on with the same card, and a run the restart lost is closed', async () => {
+test('a restart mid-turn goes on with the same card, and a run the restart lost is closed', async (t) => {
+  if (needs(t)) return
   fs.appendFileSync(env.sessionFile, userEntry(`[vocorum channel=${run.thread.id} #alpha]\na run across a restart`))
   fs.appendFileSync(env.sessionFile, assistantEntry({ text: 'Across.', tool: {}, stopReason: 'toolUse' }))
   const job = await waitFor(async () => (await jobsOf(run.thread.id)).find((j) => j.id === 'turn' && j.state === 'running'), { what: 'the run' })

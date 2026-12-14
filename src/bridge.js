@@ -63,7 +63,7 @@ const HERDR_RETRY_MS = 5_000
 // What the bridge implements of the hub's bot protocol. Only what is here is
 // announced; the hub answers with the ones it knows, so an older hub simply
 // answers fewer (or has no /hub/hello at all) and the bridge keeps working.
-const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery', 'jobs', 'job-cancel', 'job-cancel-hook', 'workspace-briefing']
+const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1', 'delivery', 'jobs', 'job-cancel', 'job-cancel-hook']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -186,6 +186,9 @@ export class Bridge {
     // null: not known yet, 'yes' or 'no' as this connection's hub showed. A Briefing answer taken, by page version and text, so a Send the hub re-gives is not typed twice.
     this.briefingState = null
     this.briefingTaken = new Map()
+    // Thread metadata: the same probe (null, 'yes', 'no'), and what was set per thread.
+    this.metaState = null
+    this.metaSet = new Map()
     this.dirty = false
     this.saveTimer = null
     this.commandsRegistered = false
@@ -335,6 +338,7 @@ export class Bridge {
     // A hub with no hello is older than the Briefing page too; one with a hello
     // says so only by accepting the first page (docs/briefing.md).
     this.briefingState = 'no'
+    this.metaState = 'no'
     let answer
     try {
       answer = await this.hub.hello(HELLO_FEATURES)
@@ -348,7 +352,12 @@ export class Bridge {
     this.hubCaps.features = new Set(features)
     this.hubCaps.activityEpoch = typeof answer?.activityEpoch === 'string' ? answer.activityEpoch : null
     if (this.hub) this.hub.sendOnce = this.hubCaps.features.has('send-once')
-    this.briefingState = this.hubCaps.features.has('workspace-briefing') ? 'yes' : null
+    // The hello lists neither the Briefing page nor the thread role line (the
+    // hub names them in its client state, which a bot cannot read): a hub that
+    // answered hello is asked once, and a refusal turns each off for this
+    // connection.
+    this.briefingState = null
+    this.metaState = null
     const known = HELLO_FEATURES.filter((f) => this.hubCaps.features.has(f))
     this.log(`hub hello: ${known.join(', ') || 'none of the bridge features'}`)
     // A message re-given at the hello may carry an answer that was never sent.
@@ -884,6 +893,55 @@ export class Bridge {
     this.activityChanged()
     st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }
     this.markDirty()
+  }
+
+  // ---- thread metadata (role line, routine) -----------------------------------
+  //
+  // A thread keeps one line saying what it is for under its name, and a routine
+  // can be marked. The bridge says it once per thread: what firstmate does there.
+
+  // A conversation thread's line, from the channel it belongs to.
+  roleLineOf(st, info) {
+    if (info.kind === 'firstmate') return `Firstmate for the ${st.home.name} home`
+    if (info.kind === 'project') return `Firstmate on the ${info.project ?? info.name} project`
+    return `Firstmate in ${info.folder ? path.basename(info.folder) : info.name}`
+  }
+
+  // Fire and forget: a thread's line must never hold up a message. `fresh` is a
+  // thread this bridge has just made, with nothing a person could have set yet;
+  // any other is read first, so a line set from a device is kept.
+  describeThread(threadId, roleLine, { fresh = false, routine } = {}) {
+    if (!this.hub || this.metaState === 'no' || !threadId || !roleLine) return
+    const want = JSON.stringify([roleLine, routine ?? null])
+    if (this.metaSet.get(threadId) === want) return
+    this.metaSet.set(threadId, want)
+    if (this.metaSet.size > 2000) this.metaSet.delete(this.metaSet.keys().next().value)
+    this.sendThreadMeta(threadId, roleLine, { fresh, routine }).catch((e) => this.log(`thread metadata error: ${e.message}`))
+  }
+
+  async sendThreadMeta(threadId, roleLine, { fresh, routine }) {
+    try {
+      if (!fresh) {
+        const now = (await this.hub.getThreadMeta(threadId))?.threads?.[0]
+        if (now?.role_line) return
+      }
+      await this.hub.setThreadMeta(threadId, { role_line: roleLine, ...(routine === undefined ? {} : { routine }) })
+      this.metaState = 'yes'
+    } catch (e) {
+      // A hub before this route answers 404 "Not found"; a thread of its own
+      // that the hub does not know, or another machine's, answers with its own
+      // reason and the rest of the threads are still fine.
+      if (e.status === 404 && !/unknown thread/i.test(e.message)) {
+        this.metaState = 'no'
+        this.logOnce('meta-unsupported', 'the hub has no thread role lines; threads keep their names only')
+      } else if (e.status === 400 || e.status === 403 || e.status === 404) {
+        this.logOnce(`meta-${threadId}`, `the hub did not take the role line of ${threadId} (${e.message})`)
+      } else {
+        // Not known to have been set: let the next use try again.
+        this.metaSet.delete(threadId)
+        this.logOnce('meta-failed', `could not set a thread role line (${e.message})`)
+      }
+    }
   }
 
   // ---- needs-decision as a Briefing (workspace-briefing) --------------------
@@ -1597,6 +1655,7 @@ export class Bridge {
       if (!thread?.id) return null
       st.channels.set(thread.id, { ...info, thread: safeLabel(thread.name ?? name), parentId: m.channel_id })
       if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
+      this.describeThread(thread.id, this.roleLineOf(st, info), { fresh: true })
       return thread.id
     } catch (e) {
       this.log(`thread create error: ${e.message}`)
@@ -1706,6 +1765,8 @@ export class Bridge {
       return { ok: false, reason: `herdr did not take the message: ${e.message}` }
     }
     this.log(`${st.home.name}: delivered a message to ${conversationId}`)
+    // A thread adopted from before (a restart) gets its role line the first time it is used.
+    if (info.thread) this.describeThread(conversationId, this.roleLineOf(st, info))
     const parent = info.parentId ?? (info.thread ? null : conversationId)
     if (parent && parent !== conversationId) st.lastConversationByChannel.set(parent, conversationId)
     st.lastChannelId = conversationId
@@ -2298,6 +2359,7 @@ export class Bridge {
     const forkInfo = { ...info, thread: safeLabel(threadName), parentId }
     st.channels.set(thread.id, forkInfo)
     if (this.ownerId) await this.hub.addThreadMember(thread.id, this.ownerId).catch(() => undefined)
+    this.describeThread(thread.id, this.roleLineOf(st, info), { fresh: true })
     await this.post(st, thread.id, `${asSubtext(`Reusing context from <#${channelId}>`)}\n-# » **${username}:** ${text}`)
     const d = await this.deliver(st, forkInfo, thread.id, text, files, messageId, obligation)
     return { threadId: thread.id, d }
@@ -2449,6 +2511,7 @@ export class Bridge {
         threadId = await this.findOrCreateThread(channelId, w.title ? threadNameFor(w.title, 80) : `worker:${w.id}`)
       }
       if (!threadId) continue
+      this.describeThread(threadId, workerRoleLine(w), { routine: isRoutineKind(w.kind) ? true : undefined })
       if (!prev) {
         // A restart must not repost the same line: adopt what is already running.
         prev = { lastLine: await this.lastThreadLine(threadId), started: firstScan }
@@ -2670,6 +2733,16 @@ export function readHomeSummary(homePath) {
   }
   const inProgress = (s) => ['starting', 'working', 'validating', 'paused', 'blocked'].includes(s)
   return { workers: workers.filter((w) => inProgress(w.state)) }
+}
+
+// A worker thread's line, and whether the worker is a scheduled routine.
+function workerRoleLine(w) {
+  const what = [w.title ?? w.id, w.kind ? `(${w.kind})` : null].filter(Boolean).join(' ')
+  return `Worker ${what}`.slice(0, 300)
+}
+
+function isRoutineKind(kind) {
+  return /routine|schedul|cron|wake/i.test(String(kind ?? ''))
 }
 
 export function workerLine(w) {

@@ -122,6 +122,13 @@ export async function startEnv({ machine = 'firstmate-home', extraHome = {} } = 
       await waitFor(async () => (await env.messages(thread.id)).some((m) => m.content === `Working on ${nameSeed}.`), { what: 'the running turn' })
       return { channel, thread, project }
     },
+    // Pi records every typed prompt before it answers; close it (aborted) so
+    // the next prompt is not held behind a turn that never ends.
+    async closeLastPrompt() {
+      fs.appendFileSync(sessionFile, userEntry(fake.prompts.at(-1).text))
+      fs.appendFileSync(sessionFile, assistantEntry({ text: '', stopReason: 'aborted', errorMessage: 'Operation aborted' }))
+      await sleep(400)
+    },
     finishTurn(text = 'Finished.') {
       fs.appendFileSync(sessionFile, assistantEntry({ text, ts: Date.now() }))
     },

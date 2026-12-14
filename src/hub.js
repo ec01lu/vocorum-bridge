@@ -126,6 +126,17 @@ export class VocorumHub extends EventEmitter {
     return this.restHub('DELETE', `/hub/workspace/${encodeURIComponent(thread)}/items/${encodeURIComponent(item)}`)
   }
 
+  // A thread's one-line role and routine mark (thread-names): `role_line` null
+  // clears it. A person may set the line from a device too, so the bridge reads
+  // it first before it sets one on a thread it did not just make.
+  async setThreadMeta(thread, body) {
+    return this.restHub('PUT', `/hub/threads/${encodeURIComponent(thread)}/meta`, body)
+  }
+
+  async getThreadMeta(thread) {
+    return this.restHub('GET', `/hub/threads/meta?thread=${encodeURIComponent(thread)}`)
+  }
+
   // The machine's unfinished jobs in every thread, for a bot that restarted.
   async listJobs() {
     return this.restHub('GET', '/hub/jobs')
