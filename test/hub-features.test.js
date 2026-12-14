@@ -11,6 +11,7 @@ import path from 'node:path'
 import { Bridge } from '../src/bridge.js'
 import { VocorumHub } from '../src/hub.js'
 import { loadConfig } from '../src/config.js'
+import { screen } from './helpers/fake-herdr.js'
 
 const requests = []
 const messages = new Map()
@@ -58,6 +59,42 @@ function makeBridge(overrides = {}) {
   return new Bridge(cfg, { log: () => {} })
 }
 
+function homeState(overrides = {}) {
+  return {
+    home: { name: 'h', path: '/tmp/home' },
+    channels: new Map([['222', { name: 'project', kind: 'project', thread: 'a thread', parentId: '111' }]]),
+    cursors: new Map(),
+    pending: [],
+    queues: new Map(),
+    verbosity: new Map(),
+    typingAt: new Map(),
+    bannered: new Set(),
+    workers: new Map(),
+    lastConversationByChannel: new Map(),
+    firstmatePane: { pane_id: 'p1', agent_status: 'idle' },
+    sessionId: 'sess-1',
+    turn: null,
+    currentChannelId: null,
+    lastChannelId: null,
+    awaiting: null,
+    waiting: null,
+    ...overrides,
+  }
+}
+
+function herdrStub() {
+  return {
+    prompts: [],
+    async agentRead() {
+      return screen()
+    },
+    async agentPrompt(pane, text) {
+      this.prompts.push({ pane, text })
+    },
+    async agentSendKeys() {},
+  }
+}
+
 test('hello is a machine route at the root, not a Discord one, and answers the features the hub knows', async () => {
   requests.length = 0
   const hub = new VocorumHub({ token: '1:secret', baseUrl })
@@ -85,11 +122,17 @@ test('the bridge keeps only the features the hub names, and none when the route 
   }
   await assert.doesNotReject(() => bridge.sayHello())
   assert.equal(bridge.hubCaps.features.size, 0)
+  assert.equal(bridge.hub.sendOnce, false)
+
+  bridge.hub = { hello: async () => ({ features: ['send-once'] }) }
+  await bridge.sayHello()
+  assert.equal(bridge.hub.sendOnce, true)
 })
 
 test('every send carries a nonce with enforce_nonce, and the same nonce posts once', async () => {
   requests.length = 0
   const hub = new VocorumHub({ token: '1:secret', baseUrl })
+  hub.sendOnce = true
   const first = await hub.sendMessage('123', 'hello')
   const second = await hub.sendMessage('123', 'hello again')
   assert.notEqual(first.id, second.id)
@@ -103,8 +146,18 @@ test('every send carries a nonce with enforce_nonce, and the same nonce posts on
   assert.equal(again.duplicate, true)
 })
 
+test('an older hub gets a plain body, with no nonce and no enforce_nonce', async () => {
+  requests.length = 0
+  const hub = new VocorumHub({ token: '1:secret', baseUrl })
+  await hub.sendMessage('123', 'hello')
+  assert.equal(requests[0].body.content, 'hello')
+  assert.equal(requests[0].body.nonce, undefined)
+  assert.equal(requests[0].body.enforce_nonce, undefined)
+})
+
 test('a post held in the outbox retries with its first nonce', async () => {
   const bridge = makeBridge()
+  bridge.hubCaps = { features: new Set(['send-once']), activityEpoch: null }
   const nonces = []
   let fail = true
   bridge.hub = {
@@ -124,6 +177,27 @@ test('a post held in the outbox retries with its first nonce', async () => {
   await bridge.flushOutbox()
   assert.equal(bridge.outbox.length, 0)
   assert.deepEqual(nonces, [nonces[0], nonces[0]])
+})
+
+test('an outbox entry made before hello retries without a nonce', async () => {
+  const bridge = makeBridge()
+  const options = []
+  let fail = true
+  bridge.hub = {
+    sendMessage: async (_channel, _content, opts) => {
+      options.push(opts)
+      if (fail) {
+        fail = false
+        throw new Error('the answer was lost')
+      }
+      return { id: 'm1' }
+    },
+  }
+  bridge.broker = async () => '123'
+  await bridge.post({}, '123', 'hello')
+  assert.equal(bridge.outbox[0].nonce, null)
+  await bridge.flushOutbox()
+  assert.deepEqual(options.map((o) => o.nonce), [null, null])
 })
 
 test('homes[].machine maps a home to the hub machine, defaulting to the category name', () => {
@@ -222,11 +296,7 @@ test('a person message in a read-only channel is settled as undelivered', async 
       return { id: key, revision: body.revision, state: 'failed' }
     },
   }
-  bridge.homes.set('h', {
-    home: { name: 'h' },
-    channels: new Map([['222', { name: 'knowledge', kind: 'knowledge' }]]),
-    cursors: new Map(),
-  })
+  bridge.homes.set('h', homeState({ channels: new Map([['222', { name: 'knowledge', kind: 'knowledge' }]]) }))
   await bridge.onMessage({
     id: '111',
     channel_id: '222',
@@ -301,4 +371,73 @@ test('activity reports carry the hello epoch and a rising seq, and stop without 
   bridge.hubCaps = { features: new Set(), activityEpoch: null }
   await bridge.reportActivity()
   assert.equal(reports.length, 2)
+})
+
+test('a re-given message with a saved receipt is answered again, not delivered twice', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-regive-'))
+  const cfg = { hub: { stateDir: root }, herdr: {}, homes: [] }
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello', obligation: { id: 'ob-1', revision: 1 } }
+
+  const first = new Bridge(cfg, { log: () => {} })
+  first.ownerId = '999'
+  first.herdr = herdrStub()
+  first.hub = { typing: async () => {}, ackDelivery: async () => { throw new Error('hub unreachable') } }
+  first.homes.set('h', homeState())
+  await first.onMessage(m)
+  assert.equal(first.herdr.prompts.length, 1)
+  assert.equal(first.deliveryReceipts.get('ob-1')?.acked, false)
+
+  // Restart: the seen set is gone, the receipt was saved before the ack.
+  const second = new Bridge(cfg, { log: () => {} })
+  assert.equal(second.loadState(), true)
+  const acks = []
+  second.ownerId = '999'
+  second.herdr = herdrStub()
+  second.hub = { typing: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  second.homes.set('h', homeState())
+  await second.onMessage(m)
+  assert.equal(second.herdr.prompts.length, 0, 'the saved receipt keeps it from being typed twice')
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].key, 'ob-1')
+  assert.equal(acks[0].body.outcome, 'accepted')
+})
+
+test('an already-taken message reports its recorded outcome, not a blanket accepted', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  bridge.homes.set('h', homeState({ channels: new Map([['222', { name: 'knowledge', kind: 'knowledge' }]]) }))
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello', obligation: { id: 'ob-old', revision: 1 } }
+  await bridge.onMessage(m)
+  assert.equal(acks[0].body.outcome, 'undelivered')
+  // The same message under a new obligation: the first answer is the record.
+  await bridge.onMessage({ ...m, obligation: { id: 'ob-new', revision: 1 } })
+  assert.equal(acks.length, 2)
+  assert.equal(acks[1].body.outcome, 'undelivered')
+})
+
+test('a held prompt is not acknowledged until it is typed', async () => {
+  const bridge = makeBridge()
+  const acks = []
+  bridge.ownerId = '999'
+  bridge.herdr = herdrStub()
+  bridge.hub = { typing: async () => {}, ackDelivery: async (key, body) => { acks.push({ key, body }); return { id: key } } }
+  const st = homeState({ turn: { channelId: '333', startedAt: 1 }, currentChannelId: '333' })
+  bridge.homes.set('h', st)
+  const m = { id: '111', channel_id: '222', author: { id: '999', bot: false }, type: 0, content: 'hello', obligation: { id: 'ob-held', revision: 1 } }
+
+  await bridge.onMessage(m)
+  assert.equal(acks.length, 0, 'a merely held prompt is not answered yet')
+  assert.equal(st.pending.length, 1)
+  assert.equal(st.pending[0].obligation.id, 'ob-held')
+
+  st.turn = null
+  st.currentChannelId = null
+  await bridge.pumpPending(st)
+  assert.equal(bridge.herdr.prompts.length, 1)
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].body.outcome, 'accepted')
+  assert.equal(acks[0].body.revision, 1)
 })

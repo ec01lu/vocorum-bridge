@@ -290,6 +290,7 @@ export class Bridge {
   // mapped. The answer is the contract: only features it names are used.
   async sayHello() {
     this.hubCaps = { features: new Set(), activityEpoch: null }
+    if (this.hub) this.hub.sendOnce = false
     this.stopActivity()
     let answer
     try {
@@ -303,6 +304,7 @@ export class Bridge {
     const features = Array.isArray(answer?.features) ? answer.features.filter((f) => typeof f === 'string') : []
     this.hubCaps.features = new Set(features)
     this.hubCaps.activityEpoch = typeof answer?.activityEpoch === 'string' ? answer.activityEpoch : null
+    if (this.hub) this.hub.sendOnce = this.hubCaps.features.has('send-once')
     const known = HELLO_FEATURES.filter((f) => this.hubCaps.features.has(f))
     this.log(`hub hello: ${known.join(', ') || 'none of the bridge features'}`)
     // A message re-given at the hello may carry an answer that was never sent.
@@ -1048,9 +1050,10 @@ export class Bridge {
   async post(st, channelId, content, { replyTo = null, notify = false } = {}) {
     const target = await this.broker(st, channelId)
     const flags = notify ? NOTIFY_FLAGS : SILENT_FLAGS
-    // One nonce per logical post: the outbox keeps it, so a retry after a lost
-    // answer is the same send and the hub writes it once.
-    const nonce = newNonce()
+    // One nonce per logical post, only where the hub offered send-once: the
+    // outbox keeps it, so a retry after a lost answer is the same send and the
+    // hub writes it once. An older hub gets the plain body.
+    const nonce = this.hubCaps.features.has('send-once') ? newNonce() : null
     try {
       const sent = await this.hub.sendMessage(target, content, { replyTo, flags, nonce })
       return sent?.id ?? true
@@ -1071,7 +1074,7 @@ export class Bridge {
     }
   }
 
-  queueOutbox(channelId, content, error, { nonce = newNonce(), flags = SILENT_FLAGS } = {}) {
+  queueOutbox(channelId, content, error, { nonce = null, flags = SILENT_FLAGS } = {}) {
     if (this.outbox.length >= OUTBOX_MAX) this.outbox.shift()
     if (this.outbox.length === 0) this.log(`hub did not take a post (${error?.message ?? error}); holding it to retry`)
     this.outbox.push({ channelId, content, nonce, flags, attempts: 0, at: Date.now() })
@@ -1083,7 +1086,7 @@ export class Bridge {
     const pending = this.outbox.slice(0, 20)
     for (const item of pending) {
       try {
-        await this.hub.sendMessage(item.channelId, item.content, { nonce: item.nonce ?? newNonce(), flags: item.flags ?? SILENT_FLAGS })
+        await this.hub.sendMessage(item.channelId, item.content, { nonce: item.nonce ?? null, flags: item.flags ?? SILENT_FLAGS })
         const i = this.outbox.indexOf(item)
         if (i >= 0) this.outbox.splice(i, 1)
         this.log(`posted a held message to ${item.channelId}`)
@@ -1134,13 +1137,44 @@ export class Bridge {
     }
   }
 
+  obligationOf(m) {
+    return m?.obligation && typeof m.obligation === 'object' && m.obligation.id ? m.obligation : null
+  }
+
+  // A prompt the hub is still waiting on, held in memory for its turn.
+  heldObligation(id) {
+    for (const st of this.homes.values()) {
+      for (const item of st.pending) {
+        if (item.obligation && String(item.obligation.id) === id) return item.obligation
+      }
+    }
+    return null
+  }
+
+  receiptForMessage(id) {
+    for (const receipt of this.deliveryReceipts.values()) {
+      if (receipt.messageId === id) return receipt
+    }
+    return null
+  }
+
   async onMessage(m) {
-    const obligation = m?.obligation && typeof m.obligation === 'object' && m.obligation.id ? m.obligation : null
+    const obligation = this.obligationOf(m)
     if (obligation) {
+      const key = String(obligation.id)
+      const revision = Number(obligation.revision)
+      const prev = this.deliveryReceipts.get(key)
+      // Already answered (or being answered): take nothing again, only make
+      // sure the saved answer reached the hub.
+      if (prev && prev.revision >= revision) {
+        if (!prev.acked) await this.sendAck(key, prev)
+        return
+      }
+      const held = this.heldObligation(key)
+      if (held && Number(held.revision) >= revision) return
       // A newer revision is a fenced replacement: the message may be taken
       // again even though an older copy was already seen.
-      const prev = this.deliveryReceipts.get(String(obligation.id))
-      if (prev && prev.revision < Number(obligation.revision)) this.seen.delete(m.id)
+      if (prev || held) this.seen.delete(m.id)
     }
     const result = await this.takeMessage(m)
     if (obligation) await this.settleObligation(m, obligation, result)
@@ -1152,7 +1186,12 @@ export class Bridge {
   async takeMessage(m) {
     if (!m || !m.channel_id) return { outcome: 'ignored' }
     if (!this.ownerId) return { outcome: 'ignored', reason: 'the bridge is not connected to a server yet' }
-    if (this.markSeen(m.id)) return { outcome: 'accepted', reason: 'already taken' }
+    if (this.markSeen(m.id)) {
+      const prev = this.receiptForMessage(m.id)
+      return prev
+        ? { outcome: prev.outcome, reason: prev.reason, sessionId: prev.sessionId }
+        : { outcome: 'undelivered', reason: 'the message was already taken' }
+    }
     if (m.author?.bot) return { outcome: 'ignored' }
     if (m.type !== undefined && m.type !== 0 && m.type !== 19) return { outcome: 'ignored' }
     if (!this.mayDrive(m)) return { outcome: 'undelivered', reason: 'you are not allowed to drive this agent' }
@@ -1212,12 +1251,14 @@ export class Bridge {
     if (!conversationId) return { outcome: 'undelivered', reason: 'a thread for the message could not be started' }
     const conversationInfo = st.channels.get(conversationId) ?? info
     const sessionId = st.sessionId ?? null
+    const obligation = this.obligationOf(m)
 
     if (parsed.queue) {
       // Kimaki only acks a prompt that waits: on an idle thread the queue item
       // runs at once, exactly like a plain prompt (queue.ts enqueueInput).
       if (!this.isBusy(st) && this.queueOf(st, conversationId).length === 0) {
-        const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id)
+        const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id, obligation)
+        if (d.held) return { outcome: 'held', sessionId }
         return d.ok ? { outcome: 'accepted', sessionId } : { outcome: 'undelivered', reason: d.reason, sessionId }
       }
       await this.enqueue(st, conversationId, {
@@ -1229,7 +1270,8 @@ export class Bridge {
       return { outcome: 'accepted', sessionId }
     }
 
-    const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id)
+    const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id, obligation)
+    if (d.held) return { outcome: 'held', sessionId }
     return d.ok ? { outcome: 'accepted', sessionId } : { outcome: 'undelivered', reason: d.reason, sessionId }
   }
 
@@ -1241,6 +1283,9 @@ export class Bridge {
   async settleObligation(m, obligation, result) {
     const revision = Number(obligation.revision)
     if (!Number.isSafeInteger(revision) || revision < 0) return
+    // Merely held for its turn: nothing is answered yet. The pending item
+    // keeps the obligation and pumpPending settles it once it is typed.
+    if (result.outcome === 'held') return
     const key = String(obligation.id)
     const prev = this.deliveryReceipts.get(key)
     if (prev && prev.revision > revision) return
@@ -1263,6 +1308,9 @@ export class Bridge {
     this.deliveryReceipts.set(key, receipt)
     this.trimReceipts()
     this.markDirty()
+    // The receipt must survive a restart before the hub is told: otherwise a
+    // message delivered just before a crash is delivered again after it.
+    this.saveState()
     await this.sendAck(key, receipt)
   }
 
@@ -1388,16 +1436,16 @@ export class Bridge {
   // its own session side by side. A firstmate home has one live session, so a
   // prompt for another conversation waits its turn instead of interrupting and
   // stealing the current answer; the accepted ⚠ row. Nothing is ever dropped.
-  async deliver(st, info, conversationId, text, files = [], messageId = null) {
+  async deliver(st, info, conversationId, text, files = [], messageId = null, obligation = null) {
     const capped = capText(text)
     if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
 
     const running = this.isBusy(st) ? (st.currentChannelId ?? st.awaiting?.channelId ?? null) : null
     if (running && running !== conversationId) {
-      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId })
+      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId, obligation })
       this.markDirty()
       this.log(`${st.home.name}: holding a prompt for ${conversationId} until ${running} finishes`)
-      return { ok: true }
+      return { ok: true, held: true }
     }
 
     const priorAwaiting = st.awaiting
@@ -1502,7 +1550,14 @@ export class Bridge {
     this.markDirty()
     const info = await this.resolveChannel(st, next.channelId)
     if (!info) return
-    await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId)
+    const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null)
+    // Held again by a turn that started meanwhile: it is back in pending.
+    if (d.held || !next.obligation) return
+    await this.settleObligation(
+      { id: next.messageId, channel_id: next.channelId },
+      next.obligation,
+      d.ok ? { outcome: 'accepted', sessionId: st.sessionId ?? null } : { outcome: 'undelivered', reason: d.reason, sessionId: st.sessionId ?? null },
+    )
   }
 
   async flushQueues(st) {

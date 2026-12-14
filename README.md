@@ -54,7 +54,7 @@ The bot does not implement the hub's Kimaki-only extras (live reasoning, queue r
 
 After each gateway connection the bridge opts in to the hub's bot protocol with `POST /hub/hello`, naming only what it implements. The hub answers the features it knows, and the bridge uses exactly those: an older hub that knows none, or has no such route, is logged once and everything else keeps working. Nothing in the bridge requires the newer routes.
 
-Every message the bridge posts carries a `nonce` with `enforce_nonce`, so a send whose answer was lost is written once when it is retried (the outbox keeps the first nonce). An older hub ignores the flag and posts as before.
+When the hub offers `send-once`, every message the bridge posts carries a `nonce` with `enforce_nonce`, so a send whose answer was lost is written once when it is retried (the outbox keeps the first nonce). An older hub, or one that has not answered hello yet, gets the plain body exactly as before.
 
 When the hub offers `delivery-v1`, a person's message that arrives with an `obligation` is answered through `POST /hub/delivery/{id}/ack` with the outcome above. The bridge keeps the last 500 receipts in its state file.
 

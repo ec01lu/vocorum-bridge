@@ -42,6 +42,8 @@ export class VocorumHub extends EventEmitter {
     this.acked = false
     this.ackTimer = null
     this.closed = false
+    // Set once /hub/hello names send-once: only then does a post carry a nonce.
+    this.sendOnce = false
   }
 
   async rest(method, path, body, { root = false } = {}) {
@@ -270,8 +272,15 @@ export class VocorumHub extends EventEmitter {
 
   // Kimaki's bot lines never parse mentions or ping; the flags carry whether
   // the line notifies (footer, error) or is silent (text, tools, banner).
-  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0, nonce = null } = {}) {
-    const body = { content, nonce: nonce ?? newNonce(), enforce_nonce: true, allowed_mentions: { parse: [], replied_user: false } }
+  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0, nonce } = {}) {
+    const body = { content, allowed_mentions: { parse: [], replied_user: false } }
+    // undefined means "decide from the negotiated feature"; an explicit null
+    // keeps an outbox entry that was made before hello without one.
+    const effective = nonce === undefined ? (this.sendOnce ? newNonce() : null) : nonce
+    if (effective) {
+      body.nonce = effective
+      body.enforce_nonce = true
+    }
     if (replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false }
     if (components) body.components = components
     if (flags) body.flags = flags
