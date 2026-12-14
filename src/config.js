@@ -66,6 +66,14 @@ export function resolveHome(home, index = 0) {
   if (h.projectsFile) h.projectsFile = path.resolve(h.path, expandHome(h.projectsFile))
   if (h.projectsDir) h.projectsDir = path.resolve(h.path, expandHome(h.projectsDir))
   h.firstmateChannel = h.firstmateChannel || 'firstmate'
+  // The hub machine this home is. The category keeps the home's name, so
+  // when they differ the hub cannot read the machine from the category alone;
+  // this is the bridge's own record of it (and what it reports as).
+  if (h.machine === undefined || h.machine === null || h.machine === '') h.machine = h.name
+  if (typeof h.machine !== 'string' || !h.machine.trim() || h.machine.length > 64 || /[\x00-\x1f\x7f]/.test(h.machine)) {
+    throw new Error(`${where}.machine must be a machine name of 1 to 64 characters, got ${JSON.stringify(h.machine)}`)
+  }
+  h.machine = h.machine.trim()
   if (typeof h.firstmateChannel !== 'string' || !HOME_NAME_RE.test(h.firstmateChannel)) {
     throw new Error(`${where}.firstmateChannel must be a lowercase channel name, got ${JSON.stringify(h.firstmateChannel)}`)
   }

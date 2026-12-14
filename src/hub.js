@@ -3,6 +3,7 @@
 // (option C), which the report proved against a throwaway hub.
 import WebSocket from 'ws'
 import { EventEmitter } from 'node:events'
+import { randomBytes } from 'node:crypto'
 
 export const INTENTS = 1 | 512 | 32768 // Guilds, GuildMessages, MessageContent
 
@@ -14,6 +15,14 @@ export const ChannelType = {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// Discord's nonce: the sender's own id for a message, at most 25 characters.
+// With enforce_nonce the hub writes it once: a retry after a lost answer finds
+// the receipt instead of posting a second copy. Random, so it also survives a
+// bridge restart.
+export function newNonce() {
+  return randomBytes(12).toString('base64url')
+}
 
 // How long a heartbeat may go unanswered before the socket is treated as dead.
 const ACK_DEADLINE_MS = 10_000
@@ -33,16 +42,18 @@ export class VocorumHub extends EventEmitter {
     this.acked = false
     this.ackTimer = null
     this.closed = false
+    // Set once /hub/hello names send-once: only then does a post carry a nonce.
+    this.sendOnce = false
   }
 
-  async rest(method, path, body) {
+  async rest(method, path, body, { root = false } = {}) {
     const headers = { authorization: `Bot ${this.token}` }
     const init = { method, headers }
     if (body !== undefined) {
       headers['content-type'] = 'application/json'
       init.body = JSON.stringify(body)
     }
-    const res = await fetch(`${this.baseUrl}/api/v10${path}`, init)
+    const res = await fetch(`${this.baseUrl}${root ? '' : '/api/v10'}${path}`, init)
     const text = await res.text()
     let json = null
     try {
@@ -61,6 +72,31 @@ export class VocorumHub extends EventEmitter {
 
   async gatewayBot() {
     return this.rest('GET', '/gateway/bot')
+  }
+
+  // A machine's own route (the bot protocol): /hub/* sits at the root, not
+  // under Discord's /api/v10.
+  async restHub(method, path, body) {
+    return this.rest(method, path, body, { root: true })
+  }
+
+  // Announce what this bot implements for the current gateway connection.
+  // An older hub has no such route (or knows none of the features) and the
+  // bridge keeps working without them.
+  async hello(features) {
+    return this.restHub('POST', '/hub/hello', { features })
+  }
+
+  // Answer for one person message the hub is holding for this machine
+  // (delivery-v1). The same answer again is accepted, a different one is not.
+  async ackDelivery(id, body) {
+    return this.restHub('POST', `/hub/delivery/${encodeURIComponent(id)}/ack`, body)
+  }
+
+  // A complete activity set for this machine (activity-v1), under the epoch a
+  // hello gave.
+  async reportActivity(body) {
+    return this.restHub('PUT', '/hub/activity', body)
   }
 
   connect() {
@@ -236,8 +272,15 @@ export class VocorumHub extends EventEmitter {
 
   // Kimaki's bot lines never parse mentions or ping; the flags carry whether
   // the line notifies (footer, error) or is silent (text, tools, banner).
-  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0 } = {}) {
+  async sendMessage(channelId, content, { replyTo = null, components = null, flags = 0, nonce } = {}) {
     const body = { content, allowed_mentions: { parse: [], replied_user: false } }
+    // undefined means "decide from the negotiated feature"; an explicit null
+    // keeps an outbox entry that was made before hello without one.
+    const effective = nonce === undefined ? (this.sendOnce ? newNonce() : null) : nonce
+    if (effective) {
+      body.nonce = effective
+      body.enforce_nonce = true
+    }
     if (replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false }
     if (components) body.components = components
     if (flags) body.flags = flags

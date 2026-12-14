@@ -36,7 +36,9 @@ bin/start.sh                                     # or bin/launch.sh for the app 
 | Channels = projects | One `#channel` per line of the home's `data/projects.md`, plus `#firstmate` for the home itself and `#knowledge` for the read-only view |
 | Owner message in a channel | Opens a **thread named after the message** (as Kimaki does), then delivers the prompt to the home's live firstmate Pi session through Herdr `agent.prompt`, prefixed with the channel, thread, project and folder. A message in an existing thread steers: a busy run is interrupted with `esc` first |
 | Half-typed draft in firstmate's pane | The message is refused with Kimaki's `-# ✗ …` line; nothing is typed over unsent text |
-| Replies | Read from the Pi session file and posted as Kimaki's lines: the per-thread banner, one message per model step, `-# ┣ bash _…_` / `◼︎ edit *f* (+1-2)` tool lines, `⨯` failures, `-# ✗` errors, and the `-# *12s ⋅ 31% ⋅ model*` footer so Overview shows busy/done. Lines are silent (no pings, no link previews); the footer notifies. Typing pulses every 7 s while a run is open and stops while firstmate waits |
+| Replies | Read from the Pi session file and posted as Kimaki's lines: the per-thread banner, one message per model step, `-# ┣ bash _…_` / `◼︎ edit *f* (+1-2)` tool lines, `⨯` failures, `-# ✗` errors, and the `-# *12s ⋅ 31% ⋅ model*` footer. Lines are silent (no pings, no link previews); the footer notifies. Typing pulses every 7 s while a run is open and stops while firstmate waits |
+| Activity | A hub that offers `activity-v1` gets a complete set every 10 s: which thread is running, which waits for an answer and which has running workers, with the turn's start time. The Overview working state and the run clock stop depending on footer parsing; an older hub keeps the footer-only state |
+| Delivered messages | A hub that asks (`delivery-v1`) gets one answer per person message: `accepted` when firstmate has it (typed or queued), `undelivered` with a one-line reason when it does not (read-only channel, unsent draft in the pane, no permission, an aborted prompt, a thread that no longer exists). A prompt merely held for its turn is answered only once it is typed, so a restart that loses it leaves the obligation unanswered instead of claiming it was accepted. The receipt is saved before it is sent, so a restart answers again instead of running the message twice, and a lost answer is retried |
 | Waiting on the owner | A blocked firstmate pane, or a fresh `blocked`/`needs-decision` status line, posts Kimaki's `-# **Question:** … <@owner>` line so Overview shows waiting instead of busy |
 | Bursts and restarts | Several conversations at once are answered one at a time, each in its own thread. The session read position and the queue are saved, so an answer or a queued prompt written while the bridge was down still arrives |
 | Queue | A message ending in `. queue` (or `. q`) waits while a run is open: `-# Queued at position N…`, edited to `-# Queued` and answered with `-# Queued message sent` when it starts. On an idle thread it runs at once, like Kimaki |
@@ -48,11 +50,21 @@ bin/start.sh                                     # or bin/launch.sh for the app 
 
 The bot does not implement the hub's Kimaki-only extras (live reasoning, queue reports, machine mirror): the reference Kimaki 1.10.0 does not either, so adding them would be drift.
 
+### Talking to a newer hub
+
+After each gateway connection the bridge opts in to the hub's bot protocol with `POST /hub/hello`, naming only what it implements. The hub answers the features it knows, and the bridge uses exactly those: an older hub that knows none, or has no such route, leaves them off and everything else keeps working. Nothing in the bridge requires the newer routes.
+
+When the hub offers `send-once`, every message the bridge posts carries a `nonce` with `enforce_nonce`, so a send whose answer was lost is written once when it is retried (the outbox keeps the first nonce). An older hub, or one that has not answered hello yet, gets the plain body exactly as before.
+
+When the hub offers `delivery-v1`, a person's message that arrives with an `obligation` is answered through `POST /hub/delivery/{id}/ack` with the outcome above. The bridge keeps the last 500 receipts in its state file.
+
+When it offers `activity-v1`, the hello answer carries an `activityEpoch` and the bridge renews its activity set through `PUT /hub/activity` every 10 s until the connection closes. A refused epoch (409) is answered with a fresh hello, not a loop of rejected reports.
+
 ### Where it cannot match, and says so
 
 | Native Kimaki behaviour | Here |
 |---|---|
-| Elapsed run clock in Overview | The hub reads it from Kimaki's own recorder journal and database; the bridge cannot write those, so the state shows without the counter |
+| Elapsed run clock in Overview | The turn's real start goes with the activity report where the hub takes it (`activity-v1`); on an older hub the state shows without the counter |
 | One session per thread, `/resume`, `/fork`, `/fork-subagent`, `/new-session` | firstmate has one live session per home; threads route turns to it, serialised |
 | Voice message transcription | an audio file arrives as a file path |
 | `!command` runs in the session shell | no user-shell channel over Herdr; the text goes to firstmate |
@@ -116,6 +128,7 @@ The file is `0600` and holds `KIMAKI_*` names because that is what vocorum write
 | `herdr.reconcileMs` | How often the channel layout is re-checked (default 30000; tests use 1000) |
 | `pi.agentDir` | Where the Pi model store is read for the footer's context percentage; empty uses `PI_CODING_AGENT_DIR`, then `~/.pi/agent` |
 | `homes[].name` | The category name, and the label in the footer |
+| `homes[].machine` | The hub machine this home is (default: the home's name). The category keeps `homes[].name`; the hub itself still reads a category's machine from its name, so when the two differ the hub needs its own machine alias for first messages in a channel to be acknowledged |
 | `homes[].path` | The firstmate home; the firstmate pane is the agent pane whose working directory is this path |
 | `homes[].projectsFile` | Relative to the home; the source of the project channels |
 | `homes[].projectsDir` | Relative to the home; each project's folder is `<projectsDir>/<name>` |

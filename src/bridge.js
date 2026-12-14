@@ -19,7 +19,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
-import { VocorumHub, ChannelType, StopFlag } from './hub.js'
+import { VocorumHub, ChannelType, StopFlag, newNonce } from './hub.js'
 import { HerdrClient, discoverSocket, findFirstmatePane, sessionPathOf, sameDir } from './herdr.js'
 import { SessionReader, lastTurnInfo, sessionIdOf } from './session.js'
 import { inputBox } from './draft.js'
@@ -44,6 +44,10 @@ import { COMMANDS, handleInteraction } from './commands.js'
 import { contextLimitOf } from './models.js'
 
 const HERDR_RETRY_MS = 5_000
+// What the bridge implements of the hub's bot protocol. Only what is here is
+// announced; the hub answers with the ones it knows, so an older hub simply
+// answers fewer (or has no /hub/hello at all) and the bridge keeps working.
+const HELLO_FEATURES = ['send-once', 'delivery-v1', 'activity-v1']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -57,6 +61,15 @@ const NOTIFY_FLAGS = 4
 const PREFIX_RE = /\[vocorum channel=(\d+) /
 const INTERRUPT_SETTLE_MS = 400
 const PROMPT_SEEN_MS = 30_000
+// Delivery receipts: one per message the hub asked about. Kept across restarts
+// (a re-given message must not be delivered twice), oldest answered ones first out.
+const DELIVERY_RECEIPTS_MAX = 500
+const ACK_RETRY_MS = 10_000
+const ACK_ATTEMPTS_MAX = 20
+// The activity lease is 35 s on the hub: a complete set every 10 s, and a
+// fresh hello when the hub says the epoch is gone.
+const ACTIVITY_REPORT_MS = 10_000
+const ACTIVITY_RENEW_MS = 5_000
 
 // Anything a hub's markdown could mistake for structure is removed from a
 // thread name before it goes into a prompt, so a thread cannot inject a second
@@ -116,6 +129,7 @@ export class Bridge {
     this.log = log
     this.stopFlag = new StopFlag()
     this.hub = null
+    this.hubCaps = { features: new Set(), activityEpoch: null }
     this.herdr = null
     this.guildId = null
     this.ownerId = null
@@ -130,8 +144,15 @@ export class Bridge {
     this.catchUpNeeded = false
     this.firstConnect = true
     this.seen = new Map()
+    this.inFlight = new Set()
     this.logTimes = new Map()
     this.outbox = []
+    this.deliveryReceipts = new Map()
+    this.lastAckFlush = 0
+    this.activityTimer = null
+    this.activitySeq = 0
+    this.activityRenewing = false
+    this.activityChain = Promise.resolve()
     this.dirty = false
     this.saveTimer = null
     this.commandsRegistered = false
@@ -149,6 +170,7 @@ export class Bridge {
       if (raw && typeof raw === 'object') {
         this.persisted = raw
         this.outbox = Array.isArray(raw.outbox) ? raw.outbox.filter((e) => e && e.channelId && typeof e.content === 'string') : []
+        this.deliveryReceipts = new Map(Object.entries(raw.delivery ?? {}).filter(([, r]) => r && typeof r === 'object' && typeof r.messageId === 'string'))
         return Boolean(raw.homes && Object.keys(raw.homes).length)
       }
     } catch {
@@ -178,7 +200,12 @@ export class Bridge {
         question: st.question ?? null,
       }
     }
-    const value = { version: 3, homes, outbox: this.outbox.slice(-OUTBOX_MAX) }
+    const value = {
+      version: 3,
+      homes,
+      outbox: this.outbox.slice(-OUTBOX_MAX),
+      delivery: Object.fromEntries([...this.deliveryReceipts].slice(-DELIVERY_RECEIPTS_MAX)),
+    }
     try {
       fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const tmp = `${this.stateFile}.tmp`
@@ -240,6 +267,7 @@ export class Bridge {
     this.hub.on('interactionCreate', (i) => this.onInteraction(i).catch((e) => this.log(`interaction error: ${e.message}`)))
     this.hub.on('close', (code, reason) => {
       this.log(`gateway closed ${code} ${reason}`)
+      this.stopActivity()
       this.scheduleReconnect()
     })
     this.hub.on('error', (e) => this.log(`gateway error: ${e.message}`))
@@ -253,8 +281,126 @@ export class Bridge {
     // layout is known (see catchUp), not left to the gateway's replay buffer.
     this.catchUpNeeded = true
     await this.reconcile()
+    await this.sayHello()
     await this.registerCommands()
     this.firstConnect = false
+  }
+
+  // Opt in to the newer bot protocol, after the layout is known: a hello makes
+  // the hub give owed messages again at once, and those need their channels
+  // mapped. The answer is the contract: only features it names are used.
+  async sayHello() {
+    this.hubCaps = { features: new Set(), activityEpoch: null }
+    if (this.hub) this.hub.sendOnce = false
+    this.stopActivity()
+    let answer
+    try {
+      answer = await this.hub.hello(HELLO_FEATURES)
+    } catch (e) {
+      // A hub from before the bot protocol, or one that refuses the route:
+      // every bridge feature stays available, only the extras are off.
+      this.logOnce('hub-hello', `the hub did not take /hub/hello (${e.message}); running without the newer bot protocol`)
+      return
+    }
+    const features = Array.isArray(answer?.features) ? answer.features.filter((f) => typeof f === 'string') : []
+    this.hubCaps.features = new Set(features)
+    this.hubCaps.activityEpoch = typeof answer?.activityEpoch === 'string' ? answer.activityEpoch : null
+    if (this.hub) this.hub.sendOnce = this.hubCaps.features.has('send-once')
+    const known = HELLO_FEATURES.filter((f) => this.hubCaps.features.has(f))
+    this.log(`hub hello: ${known.join(', ') || 'none of the bridge features'}`)
+    // A message re-given at the hello may carry an answer that was never sent.
+    this.flushDeliveryAcks().catch(() => {})
+    if (this.hubCaps.features.has('activity-v1') && this.hubCaps.activityEpoch) this.startActivity()
+  }
+
+  // ---- activity -----------------------------------------------------------
+  //
+  // A complete set for the machine every 10 s: what is running, what has
+  // running workers and what waits for an answer. The hub keeps a 35 s lease,
+  // so an omitted thread is idle and a stopped bridge fades out by itself.
+
+  startActivity() {
+    this.stopActivity()
+    this.activitySeq = 0
+    this.reportActivity().catch(() => {})
+    this.activityTimer = setInterval(() => {
+      this.reportActivity().catch(() => {})
+    }, ACTIVITY_REPORT_MS)
+    this.activityTimer.unref?.()
+  }
+
+  stopActivity() {
+    if (this.activityTimer) clearInterval(this.activityTimer)
+    this.activityTimer = null
+  }
+
+  // The threads this machine is executing for, from the bridge's real turn
+  // state: the open turn, a question it waits on, and running workers.
+  activityThreads() {
+    const entries = new Map()
+    const put = (id, patch) => {
+      if (!id) return
+      const cur = entries.get(id) ?? { running: false, workers: false, waiting: false }
+      entries.set(id, { ...cur, ...patch })
+    }
+    for (const st of this.homes.values()) {
+      const waiting = this.isWaiting(st)
+      const activeId = st.turn?.channelId ?? st.currentChannelId ?? st.awaiting?.channelId ?? null
+      if (activeId) {
+        const startedAt = Math.round(Number(st.turn?.startedAt))
+        put(activeId, {
+          running: true,
+          waiting,
+          ...(Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
+        })
+      } else if (waiting && st.waiting?.channelId) {
+        put(st.waiting.channelId, { waiting: true })
+      }
+      for (const w of st.workers.values()) {
+        put(st.lastConversationByChannel.get(w.channelId) ?? w.channelId, { workers: true })
+      }
+    }
+    return [...entries].map(([id, state]) => ({ id, ...state }))
+  }
+
+  async reportActivity() {
+    const epoch = this.hubCaps.activityEpoch
+    if (!this.hub || !epoch || !this.hubCaps.features.has('activity-v1')) return
+    // seq is taken now, the sends go one at a time: an older set can never
+    // arrive after a newer one.
+    const body = { epoch, seq: ++this.activitySeq, threads: this.activityThreads() }
+    this.activityChain = this.activityChain
+      .catch(() => {})
+      .then(() => this.hub.reportActivity(body))
+      .catch((e) => this.activityFailed(e, body.epoch))
+    return this.activityChain
+  }
+
+  // A change worth telling now: the 10 s renewal would leave the app stale.
+  activityChanged() {
+    if (!this.activityTimer) return
+    this.reportActivity().catch(() => {})
+  }
+
+  activityFailed(e, epoch) {
+    // A report queued under an epoch that is already gone says nothing.
+    if (epoch !== this.hubCaps.activityEpoch) return
+    // 409: the epoch was retired (a lease ran out, or the hub restarted):
+    // a fresh hello is the only way back, and it brings a new epoch.
+    if (e.status === 409) {
+      this.stopActivity()
+      this.logOnce('activity-rehello', `activity report refused (${e.message}); announcing again`)
+      if (!this.activityRenewing) {
+        this.activityRenewing = true
+        const timer = setTimeout(() => {
+          this.activityRenewing = false
+          this.sayHello().catch(() => {})
+        }, ACTIVITY_RENEW_MS)
+        timer.unref?.()
+      }
+      return
+    }
+    this.logOnce('activity-error', `activity report failed (${e.message}); will retry`)
   }
 
   // Guild-scoped commands, registered once per connection. A failure is not
@@ -290,6 +436,7 @@ export class Bridge {
   async stop() {
     this.stopping = true
     this.stopFlag.stop()
+    this.stopActivity()
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
     if (this.saveTimer) clearTimeout(this.saveTimer)
@@ -414,6 +561,15 @@ export class Bridge {
       this.log(`created category ${home.name} (${category.id})`)
     }
     st.categoryId = category.id
+    // The hub reads a category's machine from its name. The mapping says which
+    // machine this home really is, so a mismatch is worth one clear line: the
+    // first message in a channel of that category has nobody to acknowledge it.
+    if (home.machine && home.machine.toLowerCase() !== home.name.toLowerCase()) {
+      this.logOnce(
+        `machine-${home.name}`,
+        `${home.name}: the category is named after the home, but the hub machine is ${home.machine}; the hub needs a machine alias for that name, or first messages in its channels get no delivery receipt`,
+      )
+    }
 
     const plan = homeChannelPlan(home, home.path)
     st.skipped = plan.skipped
@@ -575,6 +731,7 @@ export class Bridge {
         await this.catchUp()
       }
       await this.flushOutbox()
+      await this.flushDeliveryAcks()
     } finally {
       this.polling = false
     }
@@ -633,6 +790,7 @@ export class Bridge {
       if (st.waiting) {
         st.waiting = null
         this.markDirty()
+        this.activityChanged()
       }
       return
     }
@@ -649,6 +807,7 @@ export class Bridge {
     const text = `-# **Question:** ${reason}${who}`
     const sent = await this.post(st, channelId, text, { notify: true })
     st.waiting = { key, channelId }
+    this.activityChanged()
     st.question = { key, channelId, messageId: typeof sent === 'string' ? sent : null, at: Date.now() }
     this.markDirty()
   }
@@ -800,6 +959,7 @@ export class Bridge {
     st.turn = null
     st.pendingTools.clear()
     this.markDirty()
+    this.activityChanged()
     if (!target) return
     const stop = e.stopReason
     if (stop === 'aborted') {
@@ -890,11 +1050,16 @@ export class Bridge {
 
   async post(st, channelId, content, { replyTo = null, notify = false } = {}) {
     const target = await this.broker(st, channelId)
+    const flags = notify ? NOTIFY_FLAGS : SILENT_FLAGS
+    // One nonce per logical post, only where the hub offered send-once: the
+    // outbox keeps it, so a retry after a lost answer is the same send and the
+    // hub writes it once. An older hub gets the plain body.
+    const nonce = this.hubCaps.features.has('send-once') ? newNonce() : null
     try {
-      const sent = await this.hub.sendMessage(target, content, { replyTo, flags: notify ? NOTIFY_FLAGS : SILENT_FLAGS })
+      const sent = await this.hub.sendMessage(target, content, { replyTo, flags, nonce })
       return sent?.id ?? true
     } catch (e) {
-      this.queueOutbox(target, content, e)
+      this.queueOutbox(target, content, e, { nonce, flags })
       return false
     }
   }
@@ -910,10 +1075,10 @@ export class Bridge {
     }
   }
 
-  queueOutbox(channelId, content, error) {
+  queueOutbox(channelId, content, error, { nonce = null, flags = SILENT_FLAGS } = {}) {
     if (this.outbox.length >= OUTBOX_MAX) this.outbox.shift()
     if (this.outbox.length === 0) this.log(`hub did not take a post (${error?.message ?? error}); holding it to retry`)
-    this.outbox.push({ channelId, content, attempts: 0, at: Date.now() })
+    this.outbox.push({ channelId, content, nonce, flags, attempts: 0, at: Date.now() })
     this.markDirty()
   }
 
@@ -922,7 +1087,7 @@ export class Bridge {
     const pending = this.outbox.slice(0, 20)
     for (const item of pending) {
       try {
-        await this.hub.sendMessage(item.channelId, item.content)
+        await this.hub.sendMessage(item.channelId, item.content, { nonce: item.nonce ?? null, flags: item.flags ?? SILENT_FLAGS })
         const i = this.outbox.indexOf(item)
         if (i >= 0) this.outbox.splice(i, 1)
         this.log(`posted a held message to ${item.channelId}`)
@@ -973,13 +1138,101 @@ export class Bridge {
     }
   }
 
+  obligationOf(m) {
+    return m?.obligation && typeof m.obligation === 'object' && m.obligation.id ? m.obligation : null
+  }
+
+  // A prompt the hub is still waiting on, held in memory for its turn.
+  heldObligation(id) {
+    for (const st of this.homes.values()) {
+      for (const item of st.pending) {
+        if (item.obligation && String(item.obligation.id) === id) return item.obligation
+      }
+    }
+    return null
+  }
+
+  receiptForMessage(id) {
+    for (const receipt of this.deliveryReceipts.values()) {
+      if (receipt.messageId === id) return receipt
+    }
+    return null
+  }
+
+  // A newer revision replaces every waiting copy of the same message, so the
+  // prompt runs once and no stale revision is typed first. A queued copy was
+  // already answered accepted when it was queued; its ack line is withdrawn.
+  async dropWaitingCopies(messageId) {
+    if (!messageId) return
+    for (const st of this.homes.values()) {
+      st.pending = st.pending.filter((item) => item.messageId !== messageId)
+      for (const [channelId, q] of st.queues) {
+        const removed = q.filter((item) => item.messageId === messageId)
+        if (!removed.length) continue
+        st.queues.set(channelId, q.filter((item) => item.messageId !== messageId))
+        for (const item of removed) {
+          if (item.ackId) await this.editPost(st, channelId, item.ackId, REMOVED_FROM_QUEUE)
+        }
+      }
+    }
+    this.markDirty()
+  }
+
   async onMessage(m) {
-    if (!m || !m.channel_id) return
-    if (!this.ownerId) return
-    if (this.markSeen(m.id)) return
-    if (m.author?.bot) return
-    if (m.type !== undefined && m.type !== 0 && m.type !== 19) return
-    if (!this.mayDrive(m)) return
+    const obligation = this.obligationOf(m)
+    const key = obligation ? String(obligation.id) : null
+    if (obligation) {
+      const revision = Number(obligation.revision)
+      const prev = this.deliveryReceipts.get(key)
+      // Already answered (or being answered): take nothing again, only make
+      // sure the saved answer reached the hub.
+      if (prev && prev.revision >= revision) {
+        if (!prev.acked) await this.sendAck(key, prev)
+        return
+      }
+      const held = this.heldObligation(key)
+      if (held && Number(held.revision) >= revision) return
+      // A take for this obligation is still running: answer nothing, the
+      // running take settles it.
+      if (this.inFlight.has(key)) return
+    }
+    let result
+    if (obligation) {
+      this.inFlight.add(key)
+      try {
+        if (this.deliveryReceipts.has(key) || this.heldObligation(key)) {
+          // A newer revision is a fenced replacement: the message may be taken
+          // again, and every older waiting copy of it goes first.
+          await this.dropWaitingCopies(m.id)
+          this.seen.delete(m.id)
+        }
+        result = await this.takeMessage(m)
+      } finally {
+        this.inFlight.delete(key)
+      }
+    } else {
+      result = await this.takeMessage(m)
+    }
+    // Not a final state: forget the mark so a re-give or catchUp retries.
+    if (result.outcome === 'retry') this.seen.delete(m.id)
+    if (obligation) await this.settleObligation(m, obligation, result)
+  }
+
+  // One person's message. Returns what the bridge did with it, so an
+  // obligation (the hub is waiting for an answer) can be settled with the
+  // same outcome.
+  async takeMessage(m) {
+    if (!m || !m.channel_id) return { outcome: 'ignored' }
+    if (!this.ownerId) return { outcome: 'retry', reason: 'the bridge is not connected to a server yet' }
+    if (this.markSeen(m.id)) {
+      const prev = this.receiptForMessage(m.id)
+      return prev
+        ? { outcome: prev.outcome, reason: prev.reason, sessionId: prev.sessionId }
+        : { outcome: 'undelivered', reason: 'the message was already taken' }
+    }
+    if (m.author?.bot) return { outcome: 'ignored' }
+    if (m.type !== undefined && m.type !== 0 && m.type !== 19) return { outcome: 'ignored' }
+    if (!this.mayDrive(m)) return { outcome: 'undelivered', reason: 'you are not allowed to drive this agent' }
 
     let st = null
     let info = null
@@ -991,20 +1244,20 @@ export class Bridge {
         break
       }
     }
-    if (!st || !info) return
+    if (!st || !info) return { outcome: 'retry', reason: 'no home owns that channel' }
     this.bumpCursor(st, m.channel_id, m.id)
 
     // Read-only surfaces: never delivered, and only the worker threads answer
     // the owner so they know where to ask.
-    if (info.kind === 'knowledge') return
+    if (info.kind === 'knowledge') return { outcome: 'undelivered', reason: '#knowledge is read-only' }
     if (info.kind === 'worker') {
       await this.post(st, m.channel_id, asSubtext('worker threads are read-only here; ask firstmate in the project channel and it will relay to this worker.'))
-      return
+      return { outcome: 'undelivered', reason: 'worker threads are read-only' }
     }
 
     const raw = String(m.content ?? '').trim()
     const attachments = Array.isArray(m.attachments) ? m.attachments : []
-    if (!raw && attachments.length === 0) return
+    if (!raw && attachments.length === 0) return { outcome: 'undelivered', reason: 'the message was empty' }
 
     // Attachments are saved and the model gets their local paths, like Kimaki's
     // `<dataDir>/attachments/<messageId>/` files.
@@ -1013,14 +1266,14 @@ export class Bridge {
       files = await this.saveAttachments(m, attachments)
     } catch (e) {
       await this.post(st, m.channel_id, formatError(e.message))
-      return
+      return { outcome: 'undelivered', reason: e.message }
     }
 
     // Kimaki: in a channel every message starts a thread; `queue`/`q` there is
     // a plain prompt. In a thread the suffix decides.
     const inThread = Boolean(info.thread)
     const parsed = inThread ? stripQueueSuffix(raw) : { text: raw, queue: false }
-    if (!parsed.text && files.length === 0) return
+    if (!parsed.text && files.length === 0) return { outcome: 'undelivered', reason: 'the message had no text' }
 
     // Check the pane before opening a thread: a refusal belongs under the
     // owner's own message, and no empty thread should be left behind.
@@ -1028,20 +1281,23 @@ export class Bridge {
       const check = await this.checkComposer(st)
       if (!check.ok) {
         await this.post(st, m.channel_id, formatError(check.error), { replyTo: m.id })
-        return
+        return { outcome: 'undelivered', reason: check.error }
       }
     }
 
     const conversationId = inThread ? m.channel_id : await this.startThread(st, info, m, parsed.text || 'Kimaki session')
-    if (!conversationId) return
+    if (!conversationId) return { outcome: 'undelivered', reason: 'a thread for the message could not be started' }
     const conversationInfo = st.channels.get(conversationId) ?? info
+    const sessionId = st.sessionId ?? null
+    const obligation = this.obligationOf(m)
 
     if (parsed.queue) {
       // Kimaki only acks a prompt that waits: on an idle thread the queue item
       // runs at once, exactly like a plain prompt (queue.ts enqueueInput).
       if (!this.isBusy(st) && this.queueOf(st, conversationId).length === 0) {
-        await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id)
-        return
+        const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id, obligation)
+        if (d.held) return { outcome: 'held', sessionId }
+        return d.ok ? { outcome: 'accepted', sessionId } : { outcome: 'undelivered', reason: d.reason, sessionId }
       }
       await this.enqueue(st, conversationId, {
         text: parsed.text,
@@ -1049,10 +1305,108 @@ export class Bridge {
         files,
         ackReplyTo: m.id,
       })
-      return
+      return { outcome: 'accepted', sessionId }
     }
 
-    await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id)
+    const d = await this.deliver(st, conversationInfo, conversationId, parsed.text, files, m.id, obligation)
+    if (d.held) return { outcome: 'held', sessionId }
+    return d.ok ? { outcome: 'accepted', sessionId } : { outcome: 'undelivered', reason: d.reason, sessionId }
+  }
+
+  // ---- delivery acknowledgements -----------------------------------------
+
+  // The hub asked this bot to answer for a person's message. One answer per
+  // revision: saved before it is sent, so a restart answers again instead of
+  // delivering twice, and a lost reply is retried with the saved receipt.
+  async settleObligation(m, obligation, result) {
+    const revision = Number(obligation.revision)
+    if (!Number.isSafeInteger(revision) || revision < 0) return
+    // Merely held for its turn, or not in a final state yet: nothing is
+    // answered. pumpPending settles a held prompt once it is typed.
+    if (result.outcome === 'held' || result.outcome === 'retry') return
+    const key = String(obligation.id)
+    const prev = this.deliveryReceipts.get(key)
+    if (prev && prev.revision > revision) return
+    if (prev && prev.revision === revision) {
+      if (!prev.acked) await this.sendAck(key, prev)
+      return
+    }
+    const outcome = result.outcome === 'accepted' ? 'accepted' : 'undelivered'
+    const receipt = {
+      messageId: m.id,
+      threadId: m.channel_id,
+      sessionId: result.sessionId ?? null,
+      revision,
+      outcome,
+      reason: outcome === 'undelivered' ? this.reasonText(result.reason || 'the bridge did not take this message') : null,
+      acked: false,
+      attempts: 0,
+      at: Date.now(),
+    }
+    this.deliveryReceipts.set(key, receipt)
+    this.trimReceipts()
+    this.markDirty()
+    // The receipt must survive a restart before the hub is told: otherwise a
+    // message delivered just before a crash is delivered again after it.
+    this.saveState()
+    await this.sendAck(key, receipt)
+  }
+
+  // The author reads it: one line, and never half of a secret.
+  reasonText(reason) {
+    const text = String(reason ?? '')
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return text ? [...text].slice(0, 1000).join('') : null
+  }
+
+  async sendAck(key, receipt) {
+    if (!this.hub || receipt.acked) return
+    const body = {
+      messageId: receipt.messageId,
+      threadId: receipt.threadId,
+      sessionId: receipt.sessionId ?? null,
+      revision: receipt.revision,
+      outcome: receipt.outcome,
+      ...(receipt.reason ? { reason: receipt.reason } : {}),
+    }
+    try {
+      await this.hub.ackDelivery(key, body)
+      receipt.acked = true
+      receipt.attempts = 0
+      this.markDirty()
+    } catch (e) {
+      // 409: answered already, or this revision is not current. 404: gone, or
+      // another machine's. Neither gets better by asking again.
+      if (e.status === 409 || e.status === 404) {
+        receipt.acked = true
+        this.markDirty()
+        return
+      }
+      receipt.attempts = (receipt.attempts ?? 0) + 1
+      this.markDirty()
+      this.logOnce(`ack-${key}`, `could not acknowledge a message (${e.message}); will retry`)
+    }
+  }
+
+  async flushDeliveryAcks() {
+    if (!this.hub || this.deliveryReceipts.size === 0) return
+    if (Date.now() - this.lastAckFlush < ACK_RETRY_MS) return
+    this.lastAckFlush = Date.now()
+    for (const [key, receipt] of this.deliveryReceipts) {
+      if (receipt.acked) continue
+      if ((receipt.attempts ?? 0) >= ACK_ATTEMPTS_MAX) continue
+      await this.sendAck(key, receipt)
+    }
+  }
+
+  trimReceipts() {
+    if (this.deliveryReceipts.size <= DELIVERY_RECEIPTS_MAX) return
+    for (const [key, receipt] of this.deliveryReceipts) {
+      if (this.deliveryReceipts.size <= DELIVERY_RECEIPTS_MAX) break
+      if (receipt.acked) this.deliveryReceipts.delete(key)
+    }
   }
 
   // The thread a channel message opens, named after the message (sessions.ts:466).
@@ -1120,16 +1474,16 @@ export class Bridge {
   // its own session side by side. A firstmate home has one live session, so a
   // prompt for another conversation waits its turn instead of interrupting and
   // stealing the current answer; the accepted ⚠ row. Nothing is ever dropped.
-  async deliver(st, info, conversationId, text, files = [], messageId = null) {
+  async deliver(st, info, conversationId, text, files = [], messageId = null, obligation = null) {
     const capped = capText(text)
     if (capped.truncated) this.logOnce(`cap-${messageId ?? conversationId}`, `a message was truncated to ${MAX_MESSAGE_BYTES} bytes before delivery`)
 
     const running = this.isBusy(st) ? (st.currentChannelId ?? st.awaiting?.channelId ?? null) : null
     if (running && running !== conversationId) {
-      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId })
+      st.pending.push({ channelId: conversationId, text: capped.text, files, messageId, obligation })
       this.markDirty()
       this.log(`${st.home.name}: holding a prompt for ${conversationId} until ${running} finishes`)
-      return true
+      return { ok: true, held: true }
     }
 
     const priorAwaiting = st.awaiting
@@ -1139,7 +1493,7 @@ export class Bridge {
     if (!ready.ok) {
       st.awaiting = priorAwaiting
       await this.post(st, conversationId, formatError(ready.error))
-      return false
+      return { ok: false, reason: ready.error }
     }
 
     // The same conversation while it runs: a steer, exactly like Kimaki.
@@ -1155,7 +1509,7 @@ export class Bridge {
       if (!after.ok) {
         st.awaiting = priorAwaiting
         await this.post(st, conversationId, formatError(after.error))
-        return false
+        return { ok: false, reason: after.error }
       }
     }
 
@@ -1169,14 +1523,15 @@ export class Bridge {
     } catch (e) {
       st.awaiting = priorAwaiting
       await this.post(st, conversationId, formatError(`herdr did not take the message: ${e.message}`))
-      return false
+      return { ok: false, reason: `herdr did not take the message: ${e.message}` }
     }
     this.log(`${st.home.name}: delivered a message to ${conversationId}`)
     const parent = info.parentId ?? (info.thread ? null : conversationId)
     if (parent && parent !== conversationId) st.lastConversationByChannel.set(parent, conversationId)
     st.lastChannelId = conversationId
     await this.pulseTyping(st, conversationId, true)
-    return true
+    this.activityChanged()
+    return { ok: true }
   }
 
   prefixFor(st, info, channelId) {
@@ -1232,8 +1587,24 @@ export class Bridge {
     const next = st.pending.shift()
     this.markDirty()
     const info = await this.resolveChannel(st, next.channelId)
-    if (!info) return
-    await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId)
+    if (!info) {
+      if (next.obligation) {
+        await this.settleObligation(
+          { id: next.messageId, channel_id: next.channelId },
+          next.obligation,
+          { outcome: 'undelivered', reason: 'the thread for this prompt is no longer available', sessionId: st.sessionId ?? null },
+        )
+      }
+      return
+    }
+    const d = await this.deliver(st, info, next.channelId, next.text, next.files, next.messageId, next.obligation ?? null)
+    // Held again by a turn that started meanwhile: it is back in pending.
+    if (d.held || !next.obligation) return
+    await this.settleObligation(
+      { id: next.messageId, channel_id: next.channelId },
+      next.obligation,
+      d.ok ? { outcome: 'accepted', sessionId: st.sessionId ?? null } : { outcome: 'undelivered', reason: d.reason, sessionId: st.sessionId ?? null },
+    )
   }
 
   async flushQueues(st) {
@@ -1318,6 +1689,14 @@ export class Bridge {
     }
     const held = st.pending.filter((p) => p.channelId === channelId)
     st.pending = st.pending.filter((p) => p.channelId !== channelId)
+    for (const item of held) {
+      if (!item.obligation) continue
+      await this.settleObligation(
+        { id: item.messageId, channel_id: item.channelId },
+        item.obligation,
+        { outcome: 'undelivered', reason: 'the prompt was aborted before it ran', sessionId: st.sessionId ?? null },
+      )
+    }
     const cleared = await this.clearQueue(st, channelId)
     return { cleared: [...held.map((p) => p.text), ...cleared.cleared] }
   }

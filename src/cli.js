@@ -79,7 +79,7 @@ async function main() {
 async function doctor(cfg, log) {
   log(`config: ${configPath}`)
   log(`bot token: ${cfg.botEnv.token.split(':')[0].slice(0, 8)}… (client id only)`)
-  log(`homes: ${cfg.homes.map((h) => `${h.name} (${h.path})`).join(', ') || '(none)'}`)
+  log(`homes: ${cfg.homes.map((h) => `${h.name} (machine ${h.machine}, ${h.path})`).join(', ') || '(none)'}`)
   const socket = discoverSocket(cfg)
   log(`herdr socket: ${socket ?? 'not found (sends are disabled until it appears; the bridge retries)'}`)
   try {
