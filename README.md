@@ -48,6 +48,10 @@ bin/start.sh                                     # or bin/launch.sh for the app 
 
 The bot does not implement the hub's Kimaki-only extras (live reasoning, queue reports, machine mirror): the reference Kimaki 1.10.0 does not either, so adding them would be drift.
 
+### Talking to a newer hub
+
+After each gateway connection the bridge opts in to the hub's bot protocol with `POST /hub/hello`, naming only what it implements. The hub answers the features it knows, and the bridge uses exactly those: an older hub that knows none, or has no such route, is logged once and everything else keeps working. Nothing in the bridge requires the newer routes.
+
 ### Where it cannot match, and says so
 
 | Native Kimaki behaviour | Here |

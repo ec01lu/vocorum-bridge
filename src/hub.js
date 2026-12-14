@@ -35,14 +35,14 @@ export class VocorumHub extends EventEmitter {
     this.closed = false
   }
 
-  async rest(method, path, body) {
+  async rest(method, path, body, { root = false } = {}) {
     const headers = { authorization: `Bot ${this.token}` }
     const init = { method, headers }
     if (body !== undefined) {
       headers['content-type'] = 'application/json'
       init.body = JSON.stringify(body)
     }
-    const res = await fetch(`${this.baseUrl}/api/v10${path}`, init)
+    const res = await fetch(`${this.baseUrl}${root ? '' : '/api/v10'}${path}`, init)
     const text = await res.text()
     let json = null
     try {
@@ -61,6 +61,19 @@ export class VocorumHub extends EventEmitter {
 
   async gatewayBot() {
     return this.rest('GET', '/gateway/bot')
+  }
+
+  // A machine's own route (the bot protocol): /hub/* sits at the root, not
+  // under Discord's /api/v10.
+  async restHub(method, path, body) {
+    return this.rest(method, path, body, { root: true })
+  }
+
+  // Announce what this bot implements for the current gateway connection.
+  // An older hub has no such route (or knows none of the features) and the
+  // bridge keeps working without them.
+  async hello(features) {
+    return this.restHub('POST', '/hub/hello', { features })
   }
 
   connect() {

@@ -44,6 +44,10 @@ import { COMMANDS, handleInteraction } from './commands.js'
 import { contextLimitOf } from './models.js'
 
 const HERDR_RETRY_MS = 5_000
+// What the bridge implements of the hub's bot protocol. Only what is here is
+// announced; the hub answers with the ones it knows, so an older hub simply
+// answers fewer (or has no /hub/hello at all) and the bridge keeps working.
+const HELLO_FEATURES = ['send-once', 'delivery-v1']
 const MAX_MESSAGE_BYTES = 32_768
 const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
@@ -116,6 +120,7 @@ export class Bridge {
     this.log = log
     this.stopFlag = new StopFlag()
     this.hub = null
+    this.hubCaps = { features: new Set(), activityEpoch: null }
     this.herdr = null
     this.guildId = null
     this.ownerId = null
@@ -253,8 +258,30 @@ export class Bridge {
     // layout is known (see catchUp), not left to the gateway's replay buffer.
     this.catchUpNeeded = true
     await this.reconcile()
+    await this.sayHello()
     await this.registerCommands()
     this.firstConnect = false
+  }
+
+  // Opt in to the newer bot protocol, after the layout is known: a hello makes
+  // the hub give owed messages again at once, and those need their channels
+  // mapped. The answer is the contract: only features it names are used.
+  async sayHello() {
+    this.hubCaps = { features: new Set(), activityEpoch: null }
+    let answer
+    try {
+      answer = await this.hub.hello(HELLO_FEATURES)
+    } catch (e) {
+      // A hub from before the bot protocol, or one that refuses the route:
+      // every bridge feature stays available, only the extras are off.
+      this.logOnce('hub-hello', `the hub did not take /hub/hello (${e.message}); running without the newer bot protocol`)
+      return
+    }
+    const features = Array.isArray(answer?.features) ? answer.features.filter((f) => typeof f === 'string') : []
+    this.hubCaps.features = new Set(features)
+    this.hubCaps.activityEpoch = typeof answer?.activityEpoch === 'string' ? answer.activityEpoch : null
+    const known = HELLO_FEATURES.filter((f) => this.hubCaps.features.has(f))
+    this.log(`hub hello: ${known.join(', ') || 'none of the bridge features'}`)
   }
 
   // Guild-scoped commands, registered once per connection. A failure is not
