@@ -46,8 +46,8 @@ export class VocorumHub extends EventEmitter {
     this.sendOnce = false
   }
 
-  async rest(method, path, body, { root = false } = {}) {
-    const headers = { authorization: `Bot ${this.token}` }
+  async rest(method, path, body, { root = false, headers: extra = {} } = {}) {
+    const headers = { authorization: `Bot ${this.token}`, ...extra }
     const init = { method, headers }
     if (body !== undefined) {
       headers['content-type'] = 'application/json'
@@ -76,8 +76,8 @@ export class VocorumHub extends EventEmitter {
 
   // A machine's own route (the bot protocol): /hub/* sits at the root, not
   // under Discord's /api/v10.
-  async restHub(method, path, body) {
-    return this.rest(method, path, body, { root: true })
+  async restHub(method, path, body, headers) {
+    return this.rest(method, path, body, { root: true, headers })
   }
 
   // Announce what this bot implements for the current gateway connection.
@@ -97,6 +97,67 @@ export class VocorumHub extends EventEmitter {
   // hello gave.
   async reportActivity(body) {
     return this.restHub('PUT', '/hub/activity', body)
+  }
+
+  // A job card in a thread (jobs): created by the first PUT, changed by each
+  // later one. With a run_id and `at` the owner may ask for it to stop.
+  async putJob(thread, id, body) {
+    return this.restHub('PUT', `/hub/jobs/${encodeURIComponent(thread)}/${encodeURIComponent(id)}`, body)
+  }
+
+  // A Briefing page in a thread (workspace-briefing): the hub checks the JSON,
+  // draws it, and with `show` posts one card that asks the person to look. A
+  // version of the same item id replaces the last. The hello does not list this
+  // feature; a hub without it answers 400 "x-ws-kind must be one of ...".
+  async publishBriefing(thread, item, briefing, { show = true } = {}) {
+    return this.restHub('PUT', `/hub/workspace/${encodeURIComponent(thread)}/items/${encodeURIComponent(item)}`, briefing, {
+      'x-ws-kind': 'briefing',
+      ...(show ? { 'x-ws-show': '1' } : {}),
+    })
+  }
+
+  // What a page's Send asked: the answers behind a `ws:<item>:<v>:<action>` click.
+  async workspaceAction(thread, action) {
+    return this.restHub('GET', `/hub/workspace/${encodeURIComponent(thread)}/actions/${encodeURIComponent(action)}`)
+  }
+
+  // Close an item and remove its files.
+  async closeWorkspaceItem(thread, item) {
+    return this.restHub('DELETE', `/hub/workspace/${encodeURIComponent(thread)}/items/${encodeURIComponent(item)}`)
+  }
+
+  // A thread's one-line role and routine mark (thread-names): `role_line` null
+  // clears it. A person may set the line from a device too, so the bridge reads
+  // it first before it sets one on a thread it did not just make.
+  async setThreadMeta(thread, body) {
+    return this.restHub('PUT', `/hub/threads/${encodeURIComponent(thread)}/meta`, body)
+  }
+
+  async getThreadMeta(thread) {
+    return this.restHub('GET', `/hub/threads/meta?thread=${encodeURIComponent(thread)}`)
+  }
+
+  // The machine's unfinished jobs in every thread, for a bot that restarted.
+  async listJobs() {
+    return this.restHub('GET', '/hub/jobs')
+  }
+
+  // Stop requests the hub holds for this machine (job-cancel-hook): the wake
+  // event carries no authority, this read does.
+  async jobCancellations() {
+    return this.restHub('GET', '/hub/jobs/cancellations')
+  }
+
+  // The machine's queue report for one thread (delivery): the whole list on
+  // every change, under a seq that only grows.
+  async reportQueue(thread, body) {
+    return this.restHub('PUT', `/hub/queues/${encodeURIComponent(thread)}`, body)
+  }
+
+  // Every thread that has a list or a sleep, at connect: the machine's other
+  // lists are empty from then.
+  async sweepQueues(threads) {
+    return this.restHub('PUT', '/hub/queues', { threads })
   }
 
   connect() {
@@ -189,6 +250,8 @@ export class VocorumHub extends EventEmitter {
               this.emit('messageDelete', d)
             } else if (p.t === 'INTERACTION_CREATE') {
               this.emit('interactionCreate', d)
+            } else if (p.t === 'JOB_CANCEL_REQUESTED') {
+              this.emit('jobCancelRequested', d)
             }
           } else if (p.op === 9) {
             // Invalid session; report and stop.
@@ -314,6 +377,13 @@ export class VocorumHub extends EventEmitter {
     const value = typeof reply === 'string' ? { content: reply } : { ...(reply ?? {}) }
     const data = { allowed_mentions: { parse: [], replied_user: false }, ...value }
     return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 4, data })
+  }
+
+  // A button the hub clicked for a person (a queue action) is answered with a
+  // deferred update (type 6): nothing is drawn, `data.outcome` is the answer.
+  async deferInteraction(interaction, data = null) {
+    if (!interaction?.id || !interaction?.token) return null
+    return this.rest('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, { type: 6, ...(data ? { data } : {}) })
   }
 
   // A component interaction answers by updating the message that holds it (type 7).

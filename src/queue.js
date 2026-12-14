@@ -75,3 +75,76 @@ export function threadNameFor(text, max = 80) {
 export function btwThreadName(text) {
   return `btw: ${threadNameFor(text, 100)}`.slice(0, 100)
 }
+
+// ---- the hub's view of the queue (delivery) --------------------------------
+//
+// A hub that offers `delivery` shows the list this bridge keeps, as the hub's
+// agent-queues document describes it: items in delivery order, how each item
+// left, and a sleep. The hub runs none of it; these functions only shape what
+// the bridge already holds.
+
+export const MERGED_ACK = asSubtext('Merged into one queued message')
+
+const ITEM_ID_MAX = 64
+const REPORT_TEXT_MAX = 160
+const LEFT_MAX = 200
+
+// A hub item id is 1 to 64 characters and unique in the list.
+export function newItemId(items, base) {
+  const taken = new Set(items.flatMap((item) => [item.id, ...(item.parts ?? []).map((p) => p.id)]))
+  const stem = String(base ?? 'q').slice(0, ITEM_ID_MAX - 8)
+  for (let n = 0; ; n++) {
+    const id = `${stem}-${n}`
+    if (!taken.has(id)) return id
+  }
+}
+
+function plain(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim()
+}
+
+// One item as the hub reads it. A message of the thread speaks for itself (its
+// author and text come from it); otherwise the bridge says who and what.
+function reportEntry(item, { name = 'queued' } = {}) {
+  const out = { id: item.id, queuedAt: Number(item.at) || Date.now() }
+  if (item.messageId) out.messageId = String(item.messageId)
+  else {
+    out.from = item.parts ? { kind: 'button', name: 'merged' } : { kind: 'person', name }
+    out.text = plain(item.text).slice(0, REPORT_TEXT_MAX) || '(no text)'
+  }
+  return out
+}
+
+export function reportItem(item) {
+  const out = reportEntry(item)
+  if (item.undelivered) out.undelivered = String(item.undelivered).slice(0, 80)
+  if (item.parts?.length) out.parts = item.parts.map((p) => reportEntry(p))
+  return out
+}
+
+// The whole report for one thread. `left` is what went since the last one the
+// hub took; `sleep` is `{until, reason}` or null.
+export function queueReport({ seq, items, left = [], sleep = null, mergeAuto }) {
+  return {
+    seq,
+    items: items.map(reportItem),
+    left: left.slice(-LEFT_MAX),
+    sleep,
+    ...(typeof mergeAuto === 'boolean' ? { merge_auto: mergeAuto } : {}),
+  }
+}
+
+// Fold one queued prompt into another (or two plain ones into a merged item).
+// The merged item keeps each message as a part, so the hub can say which went
+// into it, and a delete or an edit of one message can still find it.
+export function mergedOf(first, next, id) {
+  const base = first.parts
+    ? first
+    : { id, text: first.text, files: [...(first.files ?? [])], messageId: null, ackId: null, at: first.at, parts: [partOf(first)] }
+  const parts = [...base.parts, ...(next.parts ?? [partOf(next)])]
+  return { ...base, parts, text: parts.map((p) => p.text).join('\n\n'), files: parts.flatMap((p) => p.files ?? []), undelivered: null }
+}
+
+export function partOf(item) {
+  return { id: item.id, messageId: item.messageId ?? null, text: item.text, files: item.files ?? [], ackId: item.ackId ?? null, at: item.at ?? Date.now() }
+}
