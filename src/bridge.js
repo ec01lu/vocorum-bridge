@@ -241,6 +241,9 @@ export class Bridge {
         // The run's id at the hub, so a restart mid-turn goes on with the same card.
         jobRun: st.jobRun ? { runId: st.jobRun.runId, channelId: st.jobRun.channelId } : null,
         question: st.question ?? null,
+        // Prompts held for their turn: promised to the person (a Briefing's
+        // Send is acknowledged once it is held), so a restart keeps them.
+        pending: st.pending.length ? st.pending : undefined,
       }
     }
     const value = {
@@ -596,7 +599,7 @@ export class Bridge {
         runGen: 0,
         turn: null,
         awaiting: null,
-        pending: [],
+        pending: Array.isArray(saved.pending) ? saved.pending.filter((p) => p && typeof p.channelId === 'string' && typeof p.text === 'string') : [],
         bannered: new Set(Array.isArray(saved.bannered) ? saved.bannered : []),
         pendingTools: new Map(),
         // The queue survives a restart: an acked item is a promise.
