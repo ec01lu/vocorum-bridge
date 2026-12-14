@@ -226,6 +226,42 @@ test('an outbox entry made before hello retries without a nonce', async () => {
   assert.deepEqual(options.map((o) => o.nonce), [null, null])
 })
 
+test('a reply held in the outbox keeps its reply link, and survives a long hub outage', async () => {
+  const bridge = makeBridge()
+  const sent = []
+  let up = false
+  bridge.hub = {
+    sendMessage: async (_channel, _content, opts) => {
+      sent.push(opts)
+      if (!up) throw new Error('fetch failed')
+      return { id: 'm1' }
+    },
+  }
+  bridge.broker = async () => '123'
+  await bridge.post({}, '123', 'Queued at position 1', { replyTo: '555' })
+  assert.equal(sent[0].replyTo, '555')
+  // Several minutes of polls with the hub away: nothing is dropped for being slow.
+  for (let i = 0; i < 150; i++) await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 1, 'still held')
+  up = true
+  await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 0)
+  assert.equal(sent.at(-1).replyTo, '555', 'the reply link survived the retry')
+
+  // A hub that refuses the post for good (a message it will not take) is not asked for ever.
+  let refused = 0
+  bridge.hub.sendMessage = async () => {
+    refused += 1
+    const e = new Error('400 bad request')
+    e.status = 400
+    throw e
+  }
+  bridge.outbox.push({ channelId: '123', content: 'no', nonce: null, flags: 4, attempts: 0, at: Date.now() })
+  for (let i = 0; i < 150; i++) await bridge.flushOutbox()
+  assert.equal(bridge.outbox.length, 0)
+  assert.ok(refused <= 101)
+})
+
 test('homes[].machine maps a home to the hub machine, defaulting to the category name', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vcb-machine-'))
   const home = path.join(root, 'home')

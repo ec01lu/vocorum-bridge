@@ -69,6 +69,7 @@ const MAX_ATTACHMENT_OVER = 20 * 1024 * 1024
 const SEEN_MAX = 2_000
 const OUTBOX_MAX = 200
 const OUTBOX_ATTEMPTS = 100
+const OUTBOX_MAX_AGE_MS = 24 * 60 * 60_000
 const LOG_EVERY_MS = 5 * 60_000
 const TYPING_REFRESH_MS = 6_500
 // Kimaki's message flags: bot lines are silent, a footer or an error notifies.
@@ -1336,7 +1337,7 @@ export class Bridge {
       const sent = await this.hub.sendMessage(target, content, { replyTo, flags, nonce })
       return sent?.id ?? true
     } catch (e) {
-      this.queueOutbox(target, content, e, { nonce, flags })
+      this.queueOutbox(target, content, e, { nonce, flags, replyTo })
       return false
     }
   }
@@ -1352,10 +1353,10 @@ export class Bridge {
     }
   }
 
-  queueOutbox(channelId, content, error, { nonce = null, flags = SILENT_FLAGS } = {}) {
+  queueOutbox(channelId, content, error, { nonce = null, flags = SILENT_FLAGS, replyTo = null } = {}) {
     if (this.outbox.length >= OUTBOX_MAX) this.outbox.shift()
     if (this.outbox.length === 0) this.log(`hub did not take a post (${error?.message ?? error}); holding it to retry`)
-    this.outbox.push({ channelId, content, nonce, flags, attempts: 0, at: Date.now() })
+    this.outbox.push({ channelId, content, nonce, flags, ...(replyTo && { replyTo }), attempts: 0, at: Date.now() })
     this.markDirty()
   }
 
@@ -1364,16 +1365,21 @@ export class Bridge {
     const pending = this.outbox.slice(0, 20)
     for (const item of pending) {
       try {
-        await this.hub.sendMessage(item.channelId, item.content, { nonce: item.nonce ?? null, flags: item.flags ?? SILENT_FLAGS })
+        await this.hub.sendMessage(item.channelId, item.content, { replyTo: item.replyTo ?? null, nonce: item.nonce ?? null, flags: item.flags ?? SILENT_FLAGS })
         const i = this.outbox.indexOf(item)
         if (i >= 0) this.outbox.splice(i, 1)
         this.log(`posted a held message to ${item.channelId}`)
       } catch (e) {
-        item.attempts = (item.attempts ?? 0) + 1
-        if (item.attempts > OUTBOX_ATTEMPTS) {
+        // A hub that is away (no answer, a 5xx, a rate limit) is waited out, so
+        // a reply is not lost to a long outage; one that refuses the post
+        // itself is asked a few more times, then the post is dropped.
+        const refused = e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429
+        if (refused) item.attempts = (item.attempts ?? 0) + 1
+        const expired = Date.now() - (item.at ?? Date.now()) > OUTBOX_MAX_AGE_MS
+        if (item.attempts > OUTBOX_ATTEMPTS || expired) {
           const i = this.outbox.indexOf(item)
           if (i >= 0) this.outbox.splice(i, 1)
-          this.log(`dropping a held message for ${item.channelId} after ${OUTBOX_ATTEMPTS} attempts: ${e.message}`)
+          this.log(`dropping a held message for ${item.channelId} (${expired ? 'held for a day' : `refused ${OUTBOX_ATTEMPTS} times`}): ${e.message}`)
         }
       }
     }
