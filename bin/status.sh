@@ -6,7 +6,9 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HUB_URL="${VOCORUM_BRIDGE_HUB_URL:-http://localhost:47100}"
 
-if curl -fsS -o /dev/null -m 3 "$HUB_URL/"; then
+# Any HTTP answer (a paired-only hub answers 403 here) means the hub is up.
+code=$(curl -sS -o /dev/null -m 3 -w '%{http_code}' "$HUB_URL/" 2>/dev/null)
+if [ "${code:-000}" != "000" ]; then
   echo "hub      up   $HUB_URL"
 else
   echo "hub      down $HUB_URL"
