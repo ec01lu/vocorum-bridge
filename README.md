@@ -6,7 +6,7 @@ Pi + firstmate as the engine behind a vocorum category: one category per firstma
 
 It bridges to [vocorum](https://github.com/Xipzer/vocorum), the self-hosted chat hub it runs against.
 
-**Status:** running against a live hub, with Kimaki stopped. Rollback is one command (see [Roll back to Kimaki](#roll-back-to-kimaki)).
+**Status:** running against a live hub (verified against vocorum 0.2.91), with Kimaki stopped. Rollback is one command (see [Roll back to Kimaki](#roll-back-to-kimaki)).
 
 ## Quick start
 
@@ -204,7 +204,7 @@ On the Linux side, `bin/install.sh` also writes `~/.local/share/applications/voc
 The Windows app is what pairs with the hub and keeps you signed in across restarts (the browser window cannot make a passkey in WSL; see [Sign-in](#sign-in-where-a-passkey-can-and-cannot-be-made)). Installers are built from this hub's own vocorum source, so the app matches the hub:
 
 - From the hub: `vocorum apps publish <dir>` on the hub serves the installers from its setup page to any device with a pairing code.
-- Or by hand: the installer is `Vocorum_<version>_x64-setup.exe` with a `SHA256SUMS` beside it. Copy it to Windows (a path such as `\\wsl.localhost\<distro>\home\<user>\firstmate\data\vocorum-app\` opens in Explorer), check the SHA-256, and run it. It installs per user, with no admin rights.
+- Or by hand: the installer is `Vocorum_<version>_x64-setup.exe` with a `SHA256SUMS` beside it, built here or downloaded from the [vocorum release](https://github.com/Xipzer/vocorum/releases) that matches the hub's version. Copy it to Windows (a path such as `\\wsl.localhost\<distro>\home\<user>\firstmate\data\vocorum-app\` opens in Explorer), check the SHA-256, and run it. It installs per user, with no admin rights.
 
 The installer is not code signed, so Windows says "unknown publisher" once: **More info**, then **Run anyway**.
 
@@ -215,8 +215,10 @@ Then pair it: in a WSL terminal run `bin/pair-app.sh`, open the printed `vocorum
 Windows-to-WSL works even though Linux-to-Windows interop is off: a Windows shortcut runs `wsl.exe`, which starts the WSL session, and `bin/windows-start.sh` waits for the user manager and starts the hub and bridge if they are not running. Windows then opens the app.
 
 1. **Find the distro name.** In PowerShell: `wsl.exe -l -q`.
-2. **Copy the starter.** Copy `bin/windows-start.cmd` to Windows (the Desktop, say), open it in Notepad and set `DISTRO` and `REPO` (this repository's path inside WSL) at the top.
-3. **Pin it.** Right-click the file -> **Pin to taskbar** (or make a shortcut to it first). One click starts WSL if needed, the hub and the bridge, then the Vocorum app.
+2. **Copy the starter.** Copy `bin/windows-start.cmd` to Windows (the Desktop, say), open it in Notepad and set `DISTRO` (default `Ubuntu`) and `REPO` (this repository's path inside WSL) at the top.
+3. **Pin it.** Right-click the file -> **Pin to taskbar** (or make a shortcut to it first). One click starts WSL if needed, the hub and the bridge, then the Vocorum app. If either service fails, or the app is not installed yet, the window says so and waits for a key instead of closing.
+
+The launcher counts any HTTP answer from the hub as up: a hub that only opens on paired devices answers its unpaired check with 403.
 
 Without the Windows app, the WSLg window is the one the launcher opens (see below); it cannot sign in once every device must pair.
 

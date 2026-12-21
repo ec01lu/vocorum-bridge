@@ -9,8 +9,12 @@ HUB_URL="${VOCORUM_BRIDGE_HUB_URL:-http://localhost:47100}"
 HUB_UNIT="$HOME/.config/systemd/user/vocorum-hub.service"
 BRIDGE_UNIT="$HOME/.config/systemd/user/vocorum-bridge.service"
 
+# Any HTTP answer means the hub is up: a hub that only opens on paired devices
+# answers 403 to this unpaired check.
 hub_up() {
-  curl -fsS -o /dev/null -m 3 "$HUB_URL/" 2>/dev/null
+  local code
+  code=$(curl -sS -o /dev/null -m 3 -w '%{http_code}' "$HUB_URL/" 2>/dev/null)
+  [ "${code:-000}" != "000" ]
 }
 
 bridge_up() {
